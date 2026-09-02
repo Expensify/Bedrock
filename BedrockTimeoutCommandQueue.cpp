@@ -2,9 +2,16 @@
 #include <BedrockMetrics.h>
 
 void BedrockTimeoutCommandQueue::_recordDepth(const string& operation) {
-    lock_guard<mutex> lock(_metricEmissionMutex);
     GlobalRecordMetric(Metric{.name = "bedrock.syncThreadQueue." + operation, .type = MetricType::Counter, .value = 1});
-    GlobalRecordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge, .value = _metricDepth.load()});
+    uint64_t sequence;
+    uint64_t nextSequence;
+    size_t depth;
+    do {
+        sequence = _metricSequence.load();
+        depth = _metricDepth.load();
+        nextSequence = _metricSequence.load();
+    } while (sequence != nextSequence);
+    GlobalRecordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge, .value = depth});
 }
 
 const unique_ptr<BedrockCommand>& BedrockTimeoutCommandQueue::front() const {
@@ -35,6 +42,7 @@ void BedrockTimeoutCommandQueue::push(unique_ptr<BedrockCommand>&& rhs) {
         _timeoutMap.insert(make_pair((*lastIt)->timeout(), lastIt));
 
         _metricDepth++;
+        _metricSequence++;
 
         // Write arbitrary buffer to the pipe so any subscribers will be awoken.
         // **NOTE: 1 byte so write is atomic.
@@ -70,6 +78,7 @@ unique_ptr<BedrockCommand> BedrockTimeoutCommandQueue::pop() {
         }
         item->stopTiming(BedrockCommand::QUEUE_SYNC);
         _metricDepth--;
+        _metricSequence++;
     }
 
     _recordDepth("dequeue");

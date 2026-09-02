@@ -343,7 +343,6 @@ class BedrockServer : public SQLiteServer {
     // Metrics plugins registry
     map<string, shared_ptr<BedrockMetricPlugin>> metricPlugins;
     shared_ptr<BedrockMetricRouter> _metricRouter;
-    uint64_t _metricRouterToken{0};
 
     // Functions for checking for and responding to status and control commands.
     bool _isStatusCommand(const unique_ptr<BedrockCommand>& command);

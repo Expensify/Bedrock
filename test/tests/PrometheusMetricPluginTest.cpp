@@ -1,22 +1,19 @@
-#include <BedrockMetrics.h>
 #include <plugins/PrometheusMetricPlugin.h>
 #include <test/lib/BedrockTester.h>
+#include <unistd.h>
 
 namespace {
-class TestSocket : public STCPManager::Socket {
-  public:
-    TestSocket() : STCPManager::Socket(-1, STCPManager::Socket::CONNECTED) {}
+string scrapePrometheus(uint16_t port) {
+    int socket = S_socket("127.0.0.1:" + to_string(port), true, false, true);
+    SASSERT(socket > 0);
+    SFastBuffer request("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    SASSERT(S_sendconsume(socket, request));
 
-    bool send(const string& buffer, size_t* bytesSentCount = nullptr) override {
-        response += buffer;
-        if (bytesSentCount) {
-            *bytesSentCount = buffer.size();
-        }
-        return true;
-    }
-
-    string response;
-};
+    SFastBuffer response;
+    while (S_recvappend(socket, response)) {}
+    close(socket);
+    return string(response.c_str(), response.size());
+}
 }
 
 struct PrometheusMetricPluginTest : tpunit::TestFixture {
@@ -25,7 +22,7 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
                             TEST(PrometheusMetricPluginTest::aggregatesCountersAndGauges),
                             TEST(PrometheusMetricPluginTest::rendersTimingHistograms),
                             TEST(PrometheusMetricPluginTest::escapesLabels),
-                            TEST(PrometheusMetricPluginTest::servesMetricsEndpoint)) {}
+                            TEST(PrometheusMetricPluginTest::exportsBedrockMetrics)) {}
 
     void aggregatesCountersAndGauges() {
         PrometheusMetricRegistry registry;
@@ -60,22 +57,24 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
             .tags = {{"command.name", "Query\n\"all\""}},
         });
         string output = registry.render();
-        ASSERT_TRUE(SContains(output, "command_name_"));
-        ASSERT_TRUE(SContains(output, "=\"Query\\n\\\"all\\\"\""));
+        ASSERT_TRUE(SContains(output, "command_name=\"Query\\n\\\"all\\\"\""));
     }
 
-    void servesMetricsEndpoint() {
-        SData args;
-        args["-prometheusServer"] = "127.0.0.1:9100";
-        PrometheusMetricPlugin plugin(args);
-        plugin.record(Metric{.name = "bedrock.requests", .type = MetricType::Counter, .value = 1});
-        TestSocket socket;
-        socket.recvBuffer += "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        SData ignoredRequest;
-        plugin.onPortRecv(&socket, ignoredRequest);
-        ASSERT_TRUE(SStartsWith(socket.response, "HTTP/1.1 200 OK\r\n"));
-        ASSERT_TRUE(SContains(socket.response, "Content-Type: text/plain; version=0.0.4; charset=utf-8"));
-        ASSERT_TRUE(SContains(socket.response, "bedrock_requests_total 1\n"));
-        ASSERT_TRUE(ignoredRequest.empty());
+    void exportsBedrockMetrics() {
+        // A real command must flow through Bedrock's router before the scrape,
+        // proving the configured listener exports server-generated metrics.
+        uint16_t prometheusPort = BedrockTester::ports.getPort();
+        {
+            BedrockTester tester({
+                {"-metricPlugins", "PROMETHEUS"},
+                {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)},
+            });
+            tester.executeWaitVerifyContent(SData("Ping"));
+            string response = scrapePrometheus(prometheusPort);
+            ASSERT_TRUE(SStartsWith(response, "HTTP/1.1 200 OK\r\n"));
+            ASSERT_TRUE(SContains(response, "Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_enqueue_total"));
+        }
+        BedrockTester::ports.returnPort(prometheusPort);
     }
 } __PrometheusMetricPluginTest;

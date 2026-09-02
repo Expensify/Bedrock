@@ -1,11 +1,16 @@
+#include <arpa/inet.h>
 #include <plugins/StatsDMetricPlugin.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <test/lib/BedrockTester.h>
+#include <unistd.h>
 
 struct StatsDMetricPluginTest : tpunit::TestFixture {
     StatsDMetricPluginTest()
       : tpunit::TestFixture("StatsDMetricPlugin",
                             TEST(StatsDMetricPluginTest::formatsTypes),
-                            TEST(StatsDMetricPluginTest::formatsTagsAndSampling)) {}
+                            TEST(StatsDMetricPluginTest::formatsTagsAndSampling),
+                            TEST(StatsDMetricPluginTest::exportsBedrockMetrics)) {}
 
     void formatsTypes() {
         ASSERT_TRUE(SEndsWith(StatsDMetricPlugin::formatLine(Metric{
@@ -29,5 +34,39 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         });
         ASSERT_TRUE(SContains(line, ".bedrock.metric_name:1|c|@0.5"));
         ASSERT_TRUE(SContains(line, "|#command_name:Query_value"));
+    }
+
+    void exportsBedrockMetrics() {
+        // Bind a local UDP collector before starting Bedrock so a real command
+        // can prove the StatsD worker sends server-generated observations.
+        uint16_t statsdPort = BedrockTester::ports.getPort();
+        int collector = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(statsdPort);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        SASSERT(bind(collector, (sockaddr*)&address, sizeof(address)) == 0);
+        timeval timeout{.tv_sec = 1, .tv_usec = 0};
+        setsockopt(collector, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+        bool foundMetric = false;
+        {
+            BedrockTester tester({
+                {"-metricPlugins", "STATSD"},
+                {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)},
+            });
+            tester.executeWaitVerifyContent(SData("Ping"));
+            uint64_t deadline = STimeNow() + 5'000'000;
+            while (!foundMetric && STimeNow() < deadline) {
+                char buffer[65'536];
+                ssize_t bytes = recv(collector, buffer, sizeof(buffer), 0);
+                if (bytes > 0) {
+                    foundMetric = SContains(string(buffer, bytes), ".bedrock.workerQueue.enqueue:");
+                }
+            }
+        }
+        close(collector);
+        BedrockTester::ports.returnPort(statsdPort);
+        ASSERT_TRUE(foundMetric);
     }
 } __StatsDMetricPluginTest;

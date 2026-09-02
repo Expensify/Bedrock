@@ -50,10 +50,11 @@ void BedrockMetricPlugin::stop()
 {
     {
         lock_guard<mutex> lock(_mutex);
-        bool expected = false;
-        if (!_stopping.compare_exchange_strong(expected, true)) {
+        if (_stopping) {
             return;
         }
+        // Repeated shutdown paths are harmless; only the first wakes the worker.
+        _stopping = true;
     }
     _cv.notify_all();
 }
@@ -82,9 +83,9 @@ bool BedrockMetricPlugin::waitDequeue(Metric& out, uint64_t timeoutMs)
             return false;
         }
         _cv.wait_for(lock, chrono::milliseconds(timeoutMs), [&]{ return _stopping.load() || !_queue.empty(); });
-    }
-    if (_queue.empty()) {
-        return false;
+        if (_queue.empty()) {
+            return false;
+        }
     }
     out = std::move(_queue.front());
     _queue.pop_front();

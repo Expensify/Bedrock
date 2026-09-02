@@ -22,20 +22,29 @@ BedrockCommandQueue::BedrockCommandQueue(
         [this, startFunction](unique_ptr<BedrockCommand>& command) {
             startFunction(command);
             _metricDepth++;
+            _metricSequence++;
         },
         [this, endFunction](unique_ptr<BedrockCommand>& command) {
             endFunction(command);
             _metricDepth--;
+            _metricSequence++;
         }),
     _metricName(metricName)
 { }
 
 void BedrockCommandQueue::_recordDepth(const string& operation) {
-    lock_guard<mutex> lock(_metricEmissionMutex);
     if (!operation.empty()) {
         GlobalRecordMetric(Metric{.name = _metricName + "." + operation, .type = MetricType::Counter, .value = 1});
     }
-    GlobalRecordMetric(Metric{.name = _metricName + ".depth", .type = MetricType::Gauge, .value = _metricDepth.load()});
+    uint64_t sequence;
+    uint64_t nextSequence;
+    size_t depth;
+    do {
+        sequence = _metricSequence.load();
+        depth = _metricDepth.load();
+        nextSequence = _metricSequence.load();
+    } while (sequence != nextSequence);
+    GlobalRecordMetric(Metric{.name = _metricName + ".depth", .type = MetricType::Gauge, .value = depth});
 }
 
 unique_ptr<BedrockCommand> BedrockCommandQueue::get(uint64_t waitUS, bool loggingEnabled) {
@@ -109,6 +118,7 @@ void BedrockCommandQueue::abandonFutureCommands(int msInFuture) {
         depth += queue.second.size();
     }
     _metricDepth = depth;
+    _metricSequence++;
     queueLock.unlock();
     _recordDepth("");
 }

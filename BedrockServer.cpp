@@ -702,8 +702,8 @@ void BedrockServer::worker(int threadId)
             command = commandQueue.get(100000);
 
             SAUTOPREFIX(command->request);
-        SINFO("Dequeued command " << command->request.methodLine << " (" << command->id << ") in worker, "
-              << commandQueue.size() << " commands in " << (threadId ? "" : "blocking") << " queue.");
+            SINFO("Dequeued command " << command->request.methodLine << " (" << command->id << ") in worker, "
+                  << commandQueue.size() << " commands in " << (threadId ? "" : "blocking") << " queue.");
             runCommand(move(command), threadId == 0, false);
         } catch (const BedrockCommandQueue::timeout_error& e) {
             // No commands to process after 1 second.
@@ -1301,7 +1301,7 @@ BedrockServer::BedrockServer(const SData& args_)
         for (const auto& plugin : metricPlugins) {
             _metricRouter->addPlugin(plugin.second);
         }
-        _metricRouterToken = SetGlobalMetricRouter(_metricRouter);
+        SetGlobalMetricRouter(_metricRouter);
     } else {
         SINFO("No metric plugins configured.");
     }
@@ -1376,7 +1376,7 @@ BedrockServer::BedrockServer(const SData& args_)
 }
 
 BedrockServer::~BedrockServer() {
-    ClearGlobalMetricRouter(_metricRouterToken);
+    SetGlobalMetricRouter(nullptr);
 
     // Shut down the sync thread, (which will shut down worker threads in turn).
     SINFO("Closing sync thread '" << _syncThreadName << "'");
@@ -2406,7 +2406,6 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
     string threadName = "socket" + to_string(_socketThreadNumber++);
     SInitialize(threadName);
     SINFO("[performance] Socket thread starting");
-    uint64_t connectedAt = STimeNow();
 
     // This outer loop just runs until the entire socket life cycle is done, meaning it deserializes a command,
     // waits for it to get processed, deserializes another, etc, until the socket gets closed.
@@ -2426,23 +2425,11 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
         // As long as `poll` returns 0 we've timed out, indicating that we're still waiting for something to happen. In
         // that case, we'll loop again *unless* we're shutting down.
         while (!(pollResult = poll(&pollStruct, 1, 1'000))) {
-            BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
-            if (portPlugin && portPlugin->getPortReadTimeoutMs() &&
-                STimeNow() - connectedAt >= portPlugin->getPortReadTimeoutMs() * 1000) {
-                socket.shutdown(Socket::CLOSED);
-                break;
-            }
             if (_shutdownState != RUNNING) {
                 SINFO("Socket thread exiting because no data and shutting down.");
                 socket.shutdown(Socket::CLOSED);
                 break;
             }
-        }
-
-        BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
-        if (socket.state != STCPManager::Socket::CLOSED && portPlugin && portPlugin->getPortReadTimeoutMs() &&
-            STimeNow() - connectedAt >= portPlugin->getPortReadTimeoutMs() * 1000) {
-            socket.shutdown(Socket::CLOSED);
         }
 
         // If the above loop didn't close the socket due to inactivity at shutdown, let's handle the activity.

@@ -442,12 +442,14 @@ bool SQLite::beginTransaction(SQLite::TRANSACTION_TYPE type) {
     _sharedData.openTransactionCount++;
 
     SINFO("Beginning transaction - open transaction count: " << (_sharedData.openTransactionCount));
-    GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
+    GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
+                              .value = (uint64_t)_sharedData.openTransactionCount.load()});
     uint64_t before = STimeNow();
     _insideTransaction = !SQuery(_db, "starting db transaction", "BEGIN CONCURRENT");
     if (!_insideTransaction) {
         _sharedData.openTransactionCount--;
-        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
+        GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
+                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
     } else {
         GlobalRecordMetric(Metric{ .name = "bedrock.openDatabaseTransactions.opened", .type = MetricType::Counter, .value = 1 });
     }
@@ -875,7 +877,8 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
         _queryCache.clear();
 
         _sharedData.openTransactionCount--;
-        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
+        GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
+                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
 
         if (preCheckpointCallback != nullptr) {
             (*preCheckpointCallback)();
@@ -962,7 +965,8 @@ void SQLite::rollback() {
         }
 
         _sharedData.openTransactionCount--;
-        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
+        GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
+                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
 
         // Finally done with this.
         _insideTransaction = false;

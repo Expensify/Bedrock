@@ -281,26 +281,24 @@ void BedrockCommand::finalizeTimingInfo() {
 
     // Build a map of the values we care about.
     map<string, uint64_t> valuePairs = {
-        {"prePeekTime",     prePeekTotal},
-        {"peekTime",        peekTotal},
-        {"processTime",     processTotal},
-        {"postProcessTime", postProcessTotal},
-        {"totalTime",       totalTime},
-        {"unaccountedTime", unaccountedTime},
+        {"prePeekTime",                  prePeekTotal},
+        {"peekTime",                     peekTotal},
+        {"processTime",                  processTotal},
+        {"postProcessTime",              postProcessTotal},
+        {"totalTime",                    totalTime},
+        {"unaccountedTime",              unaccountedTime},
+        {"commitWorkerTime",             commitWorkerTotal},
+        {"commitSyncTime",               commitSyncTotal},
+        {"queueWorkerTime",              queueWorkerTotal},
+        {"queueSyncTime",                queueSyncTotal},
+        {"queueBlockingTime",            queueBlockingTotal},
+        {"queuePageLockTime",            queuePageLockTotal},
+        {"blockingCommitPrePeekTime",     blockingPrePeekTotal},
+        {"blockingCommitPeekTime",        blockingPeekTotal},
+        {"blockingCommitProcessTime",     blockingProcessTotal},
+        {"blockingCommitPostProcessTime", blockingPostProcessTotal},
+        {"blockingCommitCommitTime",      blockingCommitWorkerTotal},
     };
-
-    // Also include commit and queue breakdowns so the reply contains everything needed for metrics.
-    valuePairs.emplace("commitWorkerTime", commitWorkerTotal);
-    valuePairs.emplace("commitSyncTime", commitSyncTotal);
-    valuePairs.emplace("queueWorkerTime", queueWorkerTotal);
-    valuePairs.emplace("queueSyncTime", queueSyncTotal);
-    valuePairs.emplace("queueBlockingTime", queueBlockingTotal);
-    valuePairs.emplace("queuePageLockTime", queuePageLockTotal);
-    valuePairs.emplace("blockingCommitPrePeekTime", blockingPrePeekTotal);
-    valuePairs.emplace("blockingCommitPeekTime", blockingPeekTotal);
-    valuePairs.emplace("blockingCommitProcessTime", blockingProcessTotal);
-    valuePairs.emplace("blockingCommitPostProcessTime", blockingPostProcessTotal);
-    valuePairs.emplace("blockingCommitCommitTime", blockingCommitWorkerTotal);
 
     // We also want to know what leader did if we're on a follower.
     uint64_t upstreamPeekTime = 0;

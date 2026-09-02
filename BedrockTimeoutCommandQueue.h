@@ -20,5 +20,5 @@ class BedrockTimeoutCommandQueue : public SSynchronizedQueue<unique_ptr<BedrockC
     // they stay valid as we manipulate the list, avoiding walking the list to re-locate them.
     multimap<uint64_t, list<unique_ptr<BedrockCommand>>::iterator> _timeoutMap;
     atomic<size_t> _metricDepth{0};
-    mutex _metricEmissionMutex;
+    atomic<uint64_t> _metricSequence{0};
 };

@@ -63,5 +63,3 @@ class BedrockMetricPlugin : public BedrockPortPlugin {
     const size_t _maxQueueSize;
     atomic<uint64_t> _dropped{0};
 };
-
-

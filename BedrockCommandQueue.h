@@ -39,5 +39,5 @@ class BedrockCommandQueue : public SScheduledPriorityQueue<unique_ptr<BedrockCom
     void _recordDepth(const string& operation);
     const string _metricName;
     atomic<size_t> _metricDepth{0};
-    mutex _metricEmissionMutex;
+    atomic<uint64_t> _metricSequence{0};
 };

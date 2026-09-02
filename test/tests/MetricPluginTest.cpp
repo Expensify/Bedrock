@@ -39,17 +39,30 @@ struct MetricPluginTest : tpunit::TestFixture {
                             TEST(MetricPluginTest::dualExporterDelivery)) {}
 
     void boundedQueue() {
+        // A one-item queue accepts its first observation and rejects the next,
+        // so the drop counter increments while FIFO data remains intact.
         SData args;
         QueueMetricPlugin plugin(args, 1);
+
+        // The first metric should queue successfully because capacity remains.
         ASSERT_TRUE(plugin.enqueue(Metric{.name = "first"}));
+
+        // The second metric should be dropped because the queue limit is one.
         ASSERT_FALSE(plugin.enqueue(Metric{.name = "second"}));
+
+        // Exactly one rejected enqueue should be reported as dropped.
         ASSERT_EQUAL((uint64_t)1, plugin.droppedCount());
+
+        // Draining should return only the queued metric even when two are
+        // requested, and its content should match the first observation.
         vector<Metric> metrics = plugin.drain(2);
         ASSERT_EQUAL((size_t)1, metrics.size());
         ASSERT_EQUAL("first", metrics[0].name);
     }
 
     void stopWakesWaiter() {
+        // stop() must wake an idle exporter immediately and reject metrics that
+        // would otherwise be stranded after its worker exits.
         SData args;
         QueueMetricPlugin plugin(args, 1);
         atomic<bool> finished{false};
@@ -61,35 +74,52 @@ struct MetricPluginTest : tpunit::TestFixture {
         });
         plugin.stop();
         waiter.join();
+
+        // The waiting thread should wake without dequeuing nonexistent data.
         ASSERT_TRUE(finished);
         ASSERT_FALSE(dequeued);
+
+        // Metrics submitted after stop should be rejected because no worker
+        // remains to consume them.
         ASSERT_FALSE(plugin.enqueue(Metric{.name = "afterStop"}));
     }
 
     void globalRouterLifetime() {
+        // Publishing a new router redirects future global observations, while
+        // clearing it prevents dispatch to exporters during server teardown.
         SData args;
         auto firstPlugin = make_shared<RecordingMetricPlugin>(args);
         auto firstRouter = make_shared<BedrockMetricRouter>();
         firstRouter->addPlugin(firstPlugin);
-        uint64_t firstToken = SetGlobalMetricRouter(firstRouter);
+        SetGlobalMetricRouter(firstRouter);
+        GlobalRecordMetric(Metric{.name = "first"});
+
+        // The initially published router should receive the first observation.
+        ASSERT_EQUAL((size_t)1, firstPlugin->metrics.size());
 
         auto secondPlugin = make_shared<RecordingMetricPlugin>(args);
         auto secondRouter = make_shared<BedrockMetricRouter>();
         secondRouter->addPlugin(secondPlugin);
-        uint64_t secondToken = SetGlobalMetricRouter(secondRouter);
+        SetGlobalMetricRouter(secondRouter);
 
-        ClearGlobalMetricRouter(firstToken);
         GlobalRecordMetric(Metric{.name = "current"});
-        ASSERT_TRUE(firstPlugin->metrics.empty());
+
+        // Replacing the router should leave the old exporter unchanged and
+        // deliver subsequent observations only to the new exporter.
+        ASSERT_EQUAL((size_t)1, firstPlugin->metrics.size());
         ASSERT_EQUAL((size_t)1, secondPlugin->metrics.size());
 
-        ClearGlobalMetricRouter(secondToken);
+        SetGlobalMetricRouter(nullptr);
         GlobalRecordMetric(Metric{.name = "cleared"});
+
+        // Clearing the router should leave both exporter counts unchanged.
         ASSERT_EQUAL((size_t)1, secondPlugin->metrics.size());
-        ASSERT_TRUE(firstPlugin->metrics.empty());
+        ASSERT_EQUAL((size_t)1, firstPlugin->metrics.size());
     }
 
     void dualExporterDelivery() {
+        // Fan-out gives each configured exporter its own copy of the same
+        // observation, preserving its value for both output protocols.
         SData args;
         auto first = make_shared<RecordingMetricPlugin>(args);
         auto second = make_shared<RecordingMetricPlugin>(args);
@@ -97,6 +127,9 @@ struct MetricPluginTest : tpunit::TestFixture {
         router.addPlugin(first);
         router.addPlugin(second);
         router.record(Metric{.name = "bedrock.test", .type = MetricType::Counter, .value = 2});
+
+        // Both exporters should receive one copy, and fan-out must preserve
+        // the original counter value.
         ASSERT_EQUAL((size_t)1, first->metrics.size());
         ASSERT_EQUAL((size_t)1, second->metrics.size());
         ASSERT_EQUAL((uint64_t)2, second->metrics[0].value);

@@ -14,9 +14,8 @@ extern "C" BedrockMetricPlugin* BEDROCK_METRIC_PLUGIN_REGISTER_STATSD(const SDat
 }
 
 StatsDMetricPlugin::StatsDMetricPlugin(const SData& args)
-  : BedrockMetricPlugin(args)
+  : BedrockMetricPlugin(args), _destHostPort(args["-statsdServer"])
 {
-    _destHostPort = args["-statsdServer"];
     if (_destHostPort.empty()) {
         SERROR("StatsD metric plugin requires -statsdServer");
     }
