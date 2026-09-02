@@ -450,6 +450,9 @@ void BedrockServer::sync()
                           << " after failed sync commit. Sync thread has " << _syncNodeQueuedCommands.size()
                           << " queued commands.");
                     _syncNodeQueuedCommands.push(move(command));
+                    recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
+                    recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
+                                        .value = (uint64_t)_syncNodeQueuedCommands.size()});
                 } else {
                     SERROR("Unexpected sync thread commit state.");
                 }
@@ -497,6 +500,10 @@ void BedrockServer::sync()
                 SAUTOPREFIX(command->request);
                 SINFO("Sync thread dequeued command " << command->request.methodLine << ". Sync thread has "
                       << _syncNodeQueuedCommands.size() << " queued commands.");
+
+                recordMetric(Metric{.name = "bedrock.syncThread.dequeue", .type = MetricType::Counter, .value = 1});
+                recordMetric(Metric{.name = "bedrock.syncThread.depth", .type = MetricType::Gauge,
+                                    .value = (uint64_t)_syncNodeQueuedCommands.size()});
 
                 if (command->timeout() < STimeNow()) {
                     SINFO("Command '" << command->request.methodLine << "' timed out in sync thread queue, sending back to main queue.");
@@ -972,6 +979,9 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             SINFO("Sending non-parallel command " << command->request.methodLine
                                   << " to sync thread. Sync thread has " << _syncNodeQueuedCommands.size() << " queued commands.");
                             _syncNodeQueuedCommands.push(move(command));
+                            recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
+                            recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
+                                                .value = (uint64_t)_syncNodeQueuedCommands.size()});
                         } else if (_clusterMessengerCopy && _clusterMessengerCopy->runOnPeer(*command, true)) {
                             SINFO("Escalated " << command->request.methodLine << " to leader and complete, responding.");
                             _reply(command);

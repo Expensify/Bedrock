@@ -67,11 +67,17 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         {
             BedrockTester tester({{"-metricPlugins", "PROMETHEUS"},
                                   {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
-            tester.executeWaitVerifyContent(SData("Ping"));
+            SData query("Query");
+            query["query"] = "CREATE TABLE sync_metric_test (id INTEGER);";
+            query["writeConsistency"] = "2"; // QUORUM
+            tester.executeWaitVerifyContent(query);
             string response = scrapePrometheus(prometheusPort);
             ASSERT_TRUE(SStartsWith(response, "HTTP/1.1 200 OK\r\n"));
             ASSERT_TRUE(SContains(response, "Content-Type: text/plain; version=0.0.4; charset=utf-8"));
-            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_enqueue_total"));
+            ASSERT_TRUE(SContains(response, "bedrock_syncThreadQueue_enqueue_total 1\n"));
+            ASSERT_TRUE(SContains(response, "bedrock_syncThreadQueue_depth "));
+            ASSERT_TRUE(SContains(response, "bedrock_syncThread_dequeue_total 1\n"));
+            ASSERT_TRUE(SContains(response, "bedrock_syncThread_depth 0\n"));
         }
         BedrockTester::ports.returnPort(prometheusPort);
     }

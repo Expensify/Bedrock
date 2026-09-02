@@ -49,22 +49,38 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         timeval timeout{.tv_sec = 1, .tv_usec = 0};
         setsockopt(collector, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-        bool foundMetric = false;
+        bool foundEnqueue = false;
+        bool foundEnqueueDepth = false;
+        bool foundDequeue = false;
+        bool foundDequeueDepth = false;
         {
             BedrockTester tester({{"-metricPlugins", "STATSD"},
                                   {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)}}, {});
-            tester.executeWaitVerifyContent(SData("Ping"));
+            SData query("Query");
+            query["query"] = "CREATE TABLE sync_metric_test (id INTEGER);";
+            query["writeConsistency"] = "2"; // QUORUM
+            tester.executeWaitVerifyContent(query);
             uint64_t deadline = STimeNow() + 5'000'000;
-            while (!foundMetric && STimeNow() < deadline) {
+            while ((!foundEnqueue || !foundEnqueueDepth || !foundDequeue || !foundDequeueDepth) &&
+                   STimeNow() < deadline) {
                 char buffer[65'536];
                 ssize_t bytes = recv(collector, buffer, sizeof(buffer), 0);
                 if (bytes > 0) {
-                    foundMetric = SContains(string(buffer, bytes), ".bedrock.workerQueue.enqueue:");
+                    string metrics(buffer, bytes);
+                    foundEnqueue = foundEnqueue || SContains(metrics, ".bedrock.syncThreadQueue.enqueue:1|c");
+                    foundEnqueueDepth = foundEnqueueDepth ||
+                                        SContains(metrics, ".bedrock.syncThreadQueue.depth:0|g") ||
+                                        SContains(metrics, ".bedrock.syncThreadQueue.depth:1|g");
+                    foundDequeue = foundDequeue || SContains(metrics, ".bedrock.syncThread.dequeue:1|c");
+                    foundDequeueDepth = foundDequeueDepth || SContains(metrics, ".bedrock.syncThread.depth:0|g");
                 }
             }
         }
         close(collector);
         BedrockTester::ports.returnPort(statsdPort);
-        ASSERT_TRUE(foundMetric);
+        ASSERT_TRUE(foundEnqueue);
+        ASSERT_TRUE(foundEnqueueDepth);
+        ASSERT_TRUE(foundDequeue);
+        ASSERT_TRUE(foundDequeueDepth);
     }
 } __StatsDMetricPluginTest;

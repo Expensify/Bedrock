@@ -14,11 +14,7 @@ class BedrockTimeoutCommandQueue : public SSynchronizedQueue<unique_ptr<BedrockC
     unique_ptr<BedrockCommand> pop();
 
   private:
-    void _recordDepth(const string& operation);
-
     // Map of timeouts to commands in the queue. Because the queue is a std::list, we can store iterators into it and
     // they stay valid as we manipulate the list, avoiding walking the list to re-locate them.
     multimap<uint64_t, list<unique_ptr<BedrockCommand>>::iterator> _timeoutMap;
-    atomic<size_t> _metricDepth{0};
-    atomic<uint64_t> _metricSequence{0};
 };
