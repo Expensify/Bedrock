@@ -65,10 +65,8 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         // proving the configured listener exports server-generated metrics.
         uint16_t prometheusPort = BedrockTester::ports.getPort();
         {
-            BedrockTester tester({
-                {"-metricPlugins", "PROMETHEUS"},
-                {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)},
-            });
+            BedrockTester tester({{"-metricPlugins", "PROMETHEUS"},
+                                  {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
             tester.executeWaitVerifyContent(SData("Ping"));
             string response = scrapePrometheus(prometheusPort);
             ASSERT_TRUE(SStartsWith(response, "HTTP/1.1 200 OK\r\n"));

@@ -51,10 +51,8 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
 
         bool foundMetric = false;
         {
-            BedrockTester tester({
-                {"-metricPlugins", "STATSD"},
-                {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)},
-            });
+            BedrockTester tester({{"-metricPlugins", "STATSD"},
+                                  {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)}}, {});
             tester.executeWaitVerifyContent(SData("Ping"));
             uint64_t deadline = STimeNow() + 5'000'000;
             while (!foundMetric && STimeNow() < deadline) {
