@@ -9,5 +9,6 @@ void BedrockBlockingCommandQueue::stopTiming(unique_ptr<BedrockCommand>& command
 }
 
 BedrockBlockingCommandQueue::BedrockBlockingCommandQueue() :
-  BedrockCommandQueue(function<void(unique_ptr<BedrockCommand>&)>(startTiming), function<void(unique_ptr<BedrockCommand>&)>(stopTiming))
+  BedrockCommandQueue(function<void(unique_ptr<BedrockCommand>&)>(startTiming),
+                      function<void(unique_ptr<BedrockCommand>&)>(stopTiming), "bedrock.blockingQueue")
 { }

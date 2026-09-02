@@ -442,11 +442,15 @@ bool SQLite::beginTransaction(SQLite::TRANSACTION_TYPE type) {
     _sharedData.openTransactionCount++;
 
     SINFO("Beginning transaction - open transaction count: " << (_sharedData.openTransactionCount));
-    // metrics: open DB transactions
-    GlobalRecordMetric(Metric{ .name = "bedrock.openDatabaseTransactions.enqueue", .type = MetricType::Counter, .value = 1 });
-    GlobalRecordMetric(Metric{ .name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge, .value = (uint64_t)_sharedData.openTransactionCount });
+    GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
     uint64_t before = STimeNow();
     _insideTransaction = !SQuery(_db, "starting db transaction", "BEGIN CONCURRENT");
+    if (!_insideTransaction) {
+        _sharedData.openTransactionCount--;
+        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
+    } else {
+        GlobalRecordMetric(Metric{ .name = "bedrock.openDatabaseTransactions.opened", .type = MetricType::Counter, .value = 1 });
+    }
 
     // Because some other thread could commit once we've run `BEGIN CONCURRENT`, this value can be slightly behind
     // where we're actually able to start such that we know we shouldn't get a conflict if this commits successfully on
@@ -871,6 +875,7 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
         _queryCache.clear();
 
         _sharedData.openTransactionCount--;
+        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
 
         if (preCheckpointCallback != nullptr) {
             (*preCheckpointCallback)();
@@ -891,6 +896,7 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
 
                 // It might not actually be 0, but we'll just let sqlite tell us what it is next time _walHookCallback runs.
                 _sharedData.outstandingFramesToCheckpoint = 0;
+                GlobalRecordMetric(Metric{ .name = "bedrock.totalFrames", .type = MetricType::Gauge, .value = 0 });
             }
             _sharedData.checkpointInProgress.clear();
         }
@@ -956,6 +962,7 @@ void SQLite::rollback() {
         }
 
         _sharedData.openTransactionCount--;
+        GlobalRecordGauge("bedrock.openDatabaseTransactions.depth", _sharedData.openTransactionCount);
 
         // Finally done with this.
         _insideTransaction = false;

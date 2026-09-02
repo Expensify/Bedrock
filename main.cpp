@@ -16,6 +16,7 @@
 #include <plugins/Jobs.h>
 #include <plugins/MySQL.h>
 #include <plugins/StatsDMetricPlugin.h>
+#include <plugins/PrometheusMetricPlugin.h>
 #include <BedrockMetricPlugin.h>
 #include <libstuff/libstuff.h>
 #include <libstuff/SSSLState.h>
@@ -54,11 +55,8 @@ set<string> loadMetricPlugins(SData& args) {
 
     set<string> postProcessedNames;
 
-    // Register built-in metric plugins here if any (none by default)
-    // Example: BedrockMetricPlugin::g_registeredMetricPluginList.emplace(make_pair("STATSD", [](const SData& a){return new StatsDMetricPlugin(a);}));
-
     BedrockMetricPlugin::g_registeredMetricPluginList.emplace(make_pair("STATSD", [](const SData& a){return new StatsDMetricPlugin(a);}));
-
+    BedrockMetricPlugin::g_registeredMetricPluginList.emplace(make_pair("PROMETHEUS", [](const SData& a){return new PrometheusMetricPlugin(a);}));
 
     for (string pluginName : plugins) {
         if (BedrockMetricPlugin::g_registeredMetricPluginList.find(SToUpper(pluginName)) != BedrockMetricPlugin::g_registeredMetricPluginList.end()) {
@@ -281,7 +279,10 @@ int main(int argc, char* argv[]) {
         cout << "-peerList       <list>      See below" << endl;
         cout << "-priority       <value>     See '-peerList Details' below (defaults to 100)" << endl;
         cout << "-plugins        <list>      Enable these plugins (defaults to 'db,jobs,cache,mysql')" << endl;
-        cout << "-metricPlugins  <list>      Enable metrics plugins (e.g., 'statsd,otel' or .so paths)" << endl;
+        cout << "-metricPlugins  <list>      Enable metrics plugins (e.g., 'statsd,prometheus' or .so paths)" << endl;
+        cout << "-statsdServer   <host:port> StatsD destination used when the StatsD metric plugin is enabled" << endl;
+        cout << "-statsdMaxDatagramBytes <n> Maximum StatsD UDP datagram size (default 1400)" << endl;
+        cout << "-prometheusServer <host:port> Prometheus scrape listener (default '127.0.0.1:9100')" << endl;
         cout << "-cacheSize      <kb>        number of KB to allocate for a page cache (defaults to 1GB)" << endl;
         cout << "-workerThreads  <#>         Number of worker threads to start (min 1, defaults to # of cores)" << endl;
         cout << "-queryLog       <filename>  Set the query log filename (default 'queryLog.csv', SIGUSR2/SIGQUIT to "
@@ -350,6 +351,7 @@ int main(int argc, char* argv[]) {
     SETDEFAULT("-cacheSize", SToStr(0));
     SETDEFAULT("-plugins", "db,jobs,cache,mysql");
     SETDEFAULT("-metricPlugins", "");
+    SETDEFAULT("-prometheusServer", "127.0.0.1:9100");
     SETDEFAULT("-priority", "100");
     SETDEFAULT("-maxJournalSize", "1000000");
     SETDEFAULT("-queryLog", "queryLog.csv");

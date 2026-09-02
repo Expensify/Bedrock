@@ -16,10 +16,12 @@ extern "C" BedrockMetricPlugin* BEDROCK_METRIC_PLUGIN_REGISTER_STATSD(const SDat
 StatsDMetricPlugin::StatsDMetricPlugin(const SData& args)
   : BedrockMetricPlugin(args)
 {
-    SDEBUG("Loaded StatsD metric plugin");
     _destHostPort = args["-statsdServer"];
+    if (_destHostPort.empty()) {
+        SERROR("StatsD metric plugin requires -statsdServer");
+    }
     if (args.isSet("-statsdMaxDatagramBytes")) {
-        _maxDatagramBytes = max<size_t>(1400, args.calcU64("-statsdMaxDatagramBytes"));
+        _maxDatagramBytes = max<size_t>(512, args.calcU64("-statsdMaxDatagramBytes"));
     }
     // Start worker
     _worker = thread(&StatsDMetricPlugin::_networkLoop, this);
@@ -70,7 +72,7 @@ string StatsDMetricPlugin::_sanitizeTagValue(const string& value)
     return out;
 }
 
-string StatsDMetricPlugin::_formatLine(const Metric& m) const
+string StatsDMetricPlugin::formatLine(const Metric& m)
 {
     const string hostname = SGetHostName();
     const string name = _sanitizeName(hostname + "." + m.name);
@@ -151,21 +153,22 @@ void StatsDMetricPlugin::_sendBatch(vector<string>& lines)
         buffer += line;
     }
     flush(buffer);
-    SDEBUG("Flushed " << lines.size() << " lines to " << _destHostPort);
 }
 
 void StatsDMetricPlugin::_networkLoop()
 {
-    while (!isStopping()) {
-        SDEBUG("Waiting for batch");
+    while (true) {
         vector<Metric> batch = waitAndDrain(_maxBatch, _maxWaitMs);
         if (batch.empty()) {
+            if (isStopping()) {
+                return;
+            }
             continue;
         }
         vector<string> lines;
         lines.reserve(batch.size());
         for (const auto& m : batch) {
-            lines.emplace_back(_formatLine(m));
+            lines.emplace_back(formatLine(m));
         }
         _sendBatch(lines);
     }

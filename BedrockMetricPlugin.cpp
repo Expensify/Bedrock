@@ -13,14 +13,18 @@ BedrockMetricPlugin::~BedrockMetricPlugin()
     stop();
 }
 
+void BedrockMetricPlugin::record(Metric metric)
+{
+    enqueue(std::move(metric));
+}
+
 bool BedrockMetricPlugin::enqueue(Metric metric)
 {
-    if (_stopping.load()) {
-        return false;
-    }
-
     {
         unique_lock<mutex> lock(_mutex);
+        if (_stopping.load()) {
+            return false;
+        }
         if (_queue.size() >= _maxQueueSize) {
             _dropped.fetch_add(1, memory_order_relaxed);
             return false;
@@ -44,10 +48,14 @@ uint64_t BedrockMetricPlugin::droppedCount() const
 
 void BedrockMetricPlugin::stop()
 {
-    bool expected = false;
-    if (_stopping.compare_exchange_strong(expected, true)) {
-        _cv.notify_all();
+    {
+        lock_guard<mutex> lock(_mutex);
+        bool expected = false;
+        if (!_stopping.compare_exchange_strong(expected, true)) {
+            return;
+        }
     }
+    _cv.notify_all();
 }
 
 bool BedrockMetricPlugin::isStopping() const
@@ -112,5 +120,3 @@ vector<Metric> BedrockMetricPlugin::waitAndDrain(size_t maxItems, uint64_t maxWa
     }
     return batch;
 }
-
-

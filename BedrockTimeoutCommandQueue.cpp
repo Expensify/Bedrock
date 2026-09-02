@@ -1,4 +1,11 @@
 #include <BedrockTimeoutCommandQueue.h>
+#include <BedrockMetrics.h>
+
+void BedrockTimeoutCommandQueue::_recordDepth(const string& operation) {
+    lock_guard<mutex> lock(_metricEmissionMutex);
+    GlobalRecordMetric(Metric{.name = "bedrock.syncThreadQueue." + operation, .type = MetricType::Counter, .value = 1});
+    GlobalRecordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge, .value = _metricDepth.load()});
+}
 
 const unique_ptr<BedrockCommand>& BedrockTimeoutCommandQueue::front() const {
     lock_guard<decltype(_queueMutex)> lock(_queueMutex);
@@ -15,47 +22,56 @@ const unique_ptr<BedrockCommand>& BedrockTimeoutCommandQueue::front() const {
 }
 
 void BedrockTimeoutCommandQueue::push(unique_ptr<BedrockCommand>&& rhs) {
-    lock_guard<decltype(_queueMutex)> lock(_queueMutex);
+    {
+        lock_guard<decltype(_queueMutex)> lock(_queueMutex);
 
-    // Add to the queue and timeout map.
-    _queue.push_back(move(rhs));
-    _queue.back()->startTiming(BedrockCommand::QUEUE_SYNC);
+        // Add to the queue and timeout map.
+        _queue.push_back(move(rhs));
+        _queue.back()->startTiming(BedrockCommand::QUEUE_SYNC);
 
-    // This is past-the-end, so we decrement it to point to the last element.
-    auto lastIt = _queue.end();
-    lastIt--;
-    _timeoutMap.insert(make_pair((*lastIt)->timeout(), lastIt));
+        // This is past-the-end, so we decrement it to point to the last element.
+        auto lastIt = _queue.end();
+        lastIt--;
+        _timeoutMap.insert(make_pair((*lastIt)->timeout(), lastIt));
 
-    // Write arbitrary buffer to the pipe so any subscribers will be awoken.
-    // **NOTE: 1 byte so write is atomic.
-    SASSERT(write(_pipeFD[1], "A", 1));
+        _metricDepth++;
+
+        // Write arbitrary buffer to the pipe so any subscribers will be awoken.
+        // **NOTE: 1 byte so write is atomic.
+        SASSERT(write(_pipeFD[1], "A", 1));
+    }
+    _recordDepth("enqueue");
 }
 
 unique_ptr<BedrockCommand> BedrockTimeoutCommandQueue::pop() {
-    lock_guard<decltype(_queueMutex)> lock(_queueMutex);
-    if (_queue.empty()) {
-        throw out_of_range("No commands");
-    }
-    if (_timeoutMap.begin()->first < STimeNow()) {
-        unique_ptr<BedrockCommand> item = move(*(_timeoutMap.begin()->second));
-        _queue.erase(_timeoutMap.begin()->second);
-        _timeoutMap.erase(_timeoutMap.begin());
+    unique_ptr<BedrockCommand> item;
+    {
+        lock_guard<decltype(_queueMutex)> lock(_queueMutex);
+        if (_queue.empty()) {
+            throw out_of_range("No commands");
+        }
+        if (_timeoutMap.begin()->first < STimeNow()) {
+            item = move(*(_timeoutMap.begin()->second));
+            _queue.erase(_timeoutMap.begin()->second);
+            _timeoutMap.erase(_timeoutMap.begin());
+        } else {
+            // We need to remove the reference in the timeout map for this item as well.
+            auto firstCommandIt = _queue.begin();
+            auto itPair = _timeoutMap.equal_range((*firstCommandIt)->timeout());
+            for (auto it = itPair.first; it != itPair.second; it++) {
+                if (it->second == firstCommandIt) {
+                    // This one points at this command, remove it.
+                    _timeoutMap.erase(it);
+                    break;
+                }
+            }
+            item = move(*firstCommandIt);
+            _queue.pop_front();
+        }
         item->stopTiming(BedrockCommand::QUEUE_SYNC);
-        return item;
+        _metricDepth--;
     }
 
-    // We need to remove the reference in the timeout map for this item as well.
-    auto firstCommandIt = _queue.begin();
-    auto itPair = _timeoutMap.equal_range((*firstCommandIt)->timeout());
-    for (auto it = itPair.first; it != itPair.second; it++) {
-        if (it->second == firstCommandIt) {
-            // This one points at this command, remove it.
-            _timeoutMap.erase(it);
-            break;
-        }
-    }
-    unique_ptr<BedrockCommand> item = move(*firstCommandIt);
-    item->stopTiming(BedrockCommand::QUEUE_SYNC);
-    _queue.pop_front();
+    _recordDepth("dequeue");
     return item;
 }

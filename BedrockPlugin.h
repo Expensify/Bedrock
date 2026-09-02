@@ -1,9 +1,10 @@
 #pragma once
 #include "BedrockCommand.h"
+#include "BedrockPortPlugin.h"
 class BedrockServer;
 
 // Simple plugin system to add functionality to a node at runtime.
-class BedrockPlugin {
+class BedrockPlugin : public BedrockPortPlugin {
   public:
     // We use these sizes to make sure the storage engine does not silently truncate data. We throw an exception
     // instead.
@@ -30,7 +31,7 @@ class BedrockPlugin {
     virtual STable getInfo();
 
     // Returns a short, descriptive name of this plugin
-    virtual const string& getName() const;
+    virtual const string& getName() const override;
 
     // Return a command, or a null pointer if this plugin can't handle this request.
     virtual unique_ptr<BedrockCommand> getCommand(SQLiteCommand&& baseCommand) = 0;
@@ -45,14 +46,14 @@ class BedrockPlugin {
 
     // Below here are several functions for allowing plugins to open a port and accept their own connections.
     // Returns "host:port" on which to listen, or empty if none
-    virtual string getPort() { return ""; }
+    virtual string getPort() override { return ""; }
 
     // Called when a socket is accepted on this plugin's port
-    virtual void onPortAccept(STCPManager::Socket* s) {}
+    virtual void onPortAccept(STCPManager::Socket* s) override {}
 
     // Called when a socket receives input
     // request: optional request to queue internally
-    virtual void onPortRecv(STCPManager::Socket* s, SData& request) { }
+    virtual void onPortRecv(STCPManager::Socket* s, SData& request) override { }
 
     // After processing the request from this plugin, this is called to send the response
     // response The response from the processed request

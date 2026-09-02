@@ -13,6 +13,7 @@
 
 class SQLitePeer;
 class BedrockCore;
+class BedrockMetricRouter;
 
 class BedrockServer : public SQLiteServer {
   public:
@@ -285,7 +286,8 @@ class BedrockServer : public SQLiteServer {
     atomic<bool> _isCommandPortLikelyBlocked;
 
     // This is a map of open listening ports to the plugin objects that created them.
-    map<unique_ptr<Port>, BedrockPlugin*> _portPluginMap;
+    map<unique_ptr<Port>, BedrockPortPlugin*> _portPluginMap;
+    map<unique_ptr<Port>, BedrockMetricPlugin*> _metricPortPluginMap;
 
     // The server version. This may be fake if the arguments contain a `versionOverride` value.
     string _version;
@@ -339,7 +341,9 @@ class BedrockServer : public SQLiteServer {
     shared_ptr<SQLiteClusterMessenger> _clusterMessenger;
 
     // Metrics plugins registry
-    map<string, unique_ptr<BedrockMetricPlugin>> metricPlugins;
+    map<string, shared_ptr<BedrockMetricPlugin>> metricPlugins;
+    shared_ptr<BedrockMetricRouter> _metricRouter;
+    uint64_t _metricRouterToken{0};
 
     // Functions for checking for and responding to status and control commands.
     bool _isStatusCommand(const unique_ptr<BedrockCommand>& command);

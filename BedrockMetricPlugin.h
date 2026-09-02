@@ -1,4 +1,5 @@
 #pragma once
+#include "BedrockPortPlugin.h"
 #include "libstuff/libstuff.h"
 #include <deque>
 #include <condition_variable>
@@ -21,14 +22,18 @@ struct Metric {
     double sampleRate{1.0};
 };
 
-class BedrockMetricPlugin {
+class BedrockMetricPlugin : public BedrockPortPlugin {
   public:
     static map<string, function<BedrockMetricPlugin*(const SData& args)>> g_registeredMetricPluginList;
 
     explicit BedrockMetricPlugin(const SData& args, size_t maxQueueSize = 100000);
     virtual ~BedrockMetricPlugin();
 
-    virtual const string& getName() const = 0;
+    virtual const string& getName() const override = 0;
+
+    // Accept a metric observation. Push exporters use the default bounded queue;
+    // scrape exporters can aggregate synchronously by overriding this method.
+    virtual void record(Metric metric);
 
     // Non-blocking enqueue. Returns false if dropped due to full queue or stopping.
     bool enqueue(Metric metric);
@@ -58,6 +63,5 @@ class BedrockMetricPlugin {
     const size_t _maxQueueSize;
     atomic<uint64_t> _dropped{0};
 };
-
 
 
