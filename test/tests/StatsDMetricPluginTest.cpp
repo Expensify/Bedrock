@@ -15,13 +15,13 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
     void formatsTypes() {
         ASSERT_TRUE(SEndsWith(StatsDMetricPlugin::formatLine(Metric{
             .name = "bedrock.requests", .type = MetricType::Counter, .value = 2}),
-            ".bedrock.requests:2|c"));
+            ".bedrock.requests:2.000000|c"));
         ASSERT_TRUE(SEndsWith(StatsDMetricPlugin::formatLine(Metric{
             .name = "bedrock.depth", .type = MetricType::Gauge, .value = 0}),
-            ".bedrock.depth:0|g"));
+            ".bedrock.depth:0.000000|g"));
         ASSERT_TRUE(SEndsWith(StatsDMetricPlugin::formatLine(Metric{
-            .name = "bedrock.time", .type = MetricType::Timing, .value = 25}),
-            ".bedrock.time:25|ms"));
+            .name = "bedrock.time", .type = MetricType::Timing, .value = 0.5}),
+            ".bedrock.time:0.500000|ms"));
     }
 
     void formatsTagsAndSampling() {
@@ -32,7 +32,7 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
             .tags = {{"command name", "Query:value"}},
             .sampleRate = 0.5,
         });
-        ASSERT_TRUE(SContains(line, ".bedrock.metric_name:1|c|@0.5"));
+        ASSERT_TRUE(SContains(line, ".bedrock.metric_name:1.000000|c|@0.500000"));
         ASSERT_TRUE(SContains(line, "|#command_name:Query_value"));
     }
 
@@ -47,32 +47,42 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         SASSERT(bind(collector, (sockaddr*)&address, sizeof(address)) == 0);
         timeval timeout{.tv_sec = 1, .tv_usec = 0};
-        setsockopt(collector, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        SASSERT(setsockopt(collector, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
 
         bool foundEnqueue = false;
         bool foundEnqueueDepth = false;
         bool foundDequeue = false;
         bool foundDequeueDepth = false;
+        bool foundRequestDuration = false;
+        bool foundProcessExecution = false;
         {
             BedrockTester tester({{"-metricPlugins", "STATSD"},
                                   {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)}}, {});
-            SData query("Query");
+            SData query("Query /statsd-private-path HTTP/1.1");
             query["query"] = "CREATE TABLE sync_metric_test (id INTEGER);";
             query["writeConsistency"] = "2"; // QUORUM
             tester.executeWaitVerifyContent(query);
             uint64_t deadline = STimeNow() + 5'000'000;
-            while ((!foundEnqueue || !foundEnqueueDepth || !foundDequeue || !foundDequeueDepth) &&
+            while ((!foundEnqueue || !foundEnqueueDepth || !foundDequeue || !foundDequeueDepth ||
+                    !foundRequestDuration || !foundProcessExecution) &&
                    STimeNow() < deadline) {
                 char buffer[65'536];
                 ssize_t bytes = recv(collector, buffer, sizeof(buffer), 0);
                 if (bytes > 0) {
                     string metrics(buffer, bytes);
-                    foundEnqueue = foundEnqueue || SContains(metrics, ".bedrock.syncThreadQueue.enqueue:1|c");
-                    foundEnqueueDepth = foundEnqueueDepth ||
-                                        SContains(metrics, ".bedrock.syncThreadQueue.depth:0|g") ||
-                                        SContains(metrics, ".bedrock.syncThreadQueue.depth:1|g");
-                    foundDequeue = foundDequeue || SContains(metrics, ".bedrock.syncThread.dequeue:1|c");
-                    foundDequeueDepth = foundDequeueDepth || SContains(metrics, ".bedrock.syncThread.depth:0|g");
+                    for (const string& metric : SParseList(metrics, '\n')) {
+                        foundEnqueue = foundEnqueue || SContains(metric, ".bedrock.syncThreadQueue.enqueue:1.000000|c");
+                        foundEnqueueDepth = foundEnqueueDepth ||
+                                            SContains(metric, ".bedrock.syncThreadQueue.depth:0.000000|g") ||
+                                            SContains(metric, ".bedrock.syncThreadQueue.depth:1.000000|g");
+                        foundDequeue = foundDequeue || SContains(metric, ".bedrock.syncThread.dequeue:1.000000|c");
+                        foundDequeueDepth = foundDequeueDepth || SContains(metric, ".bedrock.syncThread.depth:0.000000|g");
+                        foundRequestDuration = foundRequestDuration ||
+                                               (SContains(metric, ".bedrock.request.duration:") &&
+                                                SContains(metric, "|ms|#command:Query"));
+                        foundProcessExecution = foundProcessExecution ||
+                                                SContains(metric, ".bedrock.request.phase.executions:1.000000|c|#command:Query,phase:process");
+                    }
                 }
             }
         }
@@ -82,5 +92,7 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         ASSERT_TRUE(foundEnqueueDepth);
         ASSERT_TRUE(foundDequeue);
         ASSERT_TRUE(foundDequeueDepth);
+        ASSERT_TRUE(foundRequestDuration);
+        ASSERT_TRUE(foundProcessExecution);
     }
 } __StatsDMetricPluginTest;

@@ -47,6 +47,7 @@ class PrometheusMetricPlugin : public BedrockMetricPlugin {
     const string& getName() const override;
     void record(Metric metric) override;
     string getPort() override;
+    uint64_t getPortRequestTimeoutMs() const override;
     void onPortAccept(STCPManager::Socket* socket) override;
     void onPortRecv(STCPManager::Socket* socket, SData& request) override;
 
@@ -54,7 +55,8 @@ class PrometheusMetricPlugin : public BedrockMetricPlugin {
     // Prometheus text exposition format version advertised in Content-Type.
     static constexpr auto EXPOSITION_VERSION = "0.0.4";
 
-    // Bound writes so a stalled scraper cannot hold a socket thread forever.
+    // Bound request receipt and writes so a stalled scraper cannot hold a
+    // socket thread forever.
     static constexpr uint64_t PORT_TIMEOUT_MS = 5'000;
 
     string _listenHostPort;

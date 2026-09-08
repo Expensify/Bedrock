@@ -23,4 +23,10 @@ Bedrock can publish the same metric observations to multiple exporters with the
 StatsD sends bounded UDP batches to `-statsdServer`; its maximum datagram size
 defaults to 1400 bytes and can be changed with `-statsdMaxDatagramBytes`.
 Prometheus serves `GET /metrics` on `-prometheusServer` using the Prometheus
-text exposition format. The Prometheus listener defaults to loopback only.
+text exposition format. Prometheus duration families use seconds, while StatsD
+continues to use milliseconds. Request commands and phases are represented as
+labels; the `command` label contains only the canonical command verb and never
+includes HTTP paths or request content. Prometheus clients must finish sending
+their scrape request within five seconds, and response writes use the remaining
+socket timeout budget, so idle or partial clients cannot retain socket threads
+indefinitely. The Prometheus listener defaults to loopback only.

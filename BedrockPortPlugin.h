@@ -10,6 +10,7 @@ class BedrockPortPlugin {
     virtual ~BedrockPortPlugin() = default;
     virtual const string& getName() const = 0;
     virtual string getPort() { return ""; }
+    virtual uint64_t getPortRequestTimeoutMs() const { return 0; }
     virtual void onPortAccept(STCPManager::Socket* socket) {}
     virtual void onPortRecv(STCPManager::Socket* socket, SData& request) {}
 };

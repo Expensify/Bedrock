@@ -2452,6 +2452,10 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
     SInitialize(threadName);
     SINFO("[performance] Socket thread starting");
 
+    BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
+    uint64_t requestTimeoutMs = portPlugin ? portPlugin->getPortRequestTimeoutMs() : 0;
+    uint64_t requestDeadline = requestTimeoutMs ? socket.openTime + requestTimeoutMs * STIME_US_PER_MS : 0;
+
     // This outer loop just runs until the entire socket life cycle is done, meaning it deserializes a command,
     // waits for it to get processed, deserializes another, etc, until the socket gets closed.
     // This whole block is largely duplicated from `postPoll` and modified to work on a single non-blocking socket.
@@ -2469,12 +2473,31 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
 
         // As long as `poll` returns 0 we've timed out, indicating that we're still waiting for something to happen. In
         // that case, we'll loop again *unless* we're shutting down.
-        while (!(pollResult = poll(&pollStruct, 1, 1'000))) {
+        while (true) {
+            uint64_t now = STimeNow();
+            if (requestDeadline && now >= requestDeadline) {
+                socket.shutdown(Socket::CLOSED);
+                break;
+            }
+            uint64_t pollTimeoutMs = 1'000;
+            if (requestDeadline) {
+                uint64_t remainingUS = requestDeadline - now;
+                pollTimeoutMs = min<uint64_t>(pollTimeoutMs,
+                                               (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
+            }
+            pollResult = poll(&pollStruct, 1, (int)pollTimeoutMs);
+            if (pollResult) {
+                break;
+            }
             if (_shutdownState != RUNNING) {
                 SINFO("Socket thread exiting because no data and shutting down.");
                 socket.shutdown(Socket::CLOSED);
                 break;
             }
+        }
+
+        if (requestDeadline && STimeNow() >= requestDeadline) {
+            socket.shutdown(Socket::CLOSED);
         }
 
         // If the above loop didn't close the socket due to inactivity at shutdown, let's handle the activity.
@@ -2498,13 +2521,12 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
             SData request;
 
             // If the socket is owned by a plugin, we let the plugin populate our request.
-            BedrockPortPlugin* plugin = static_cast<BedrockPortPlugin*>(socket.data);
-            if (plugin) {
+            if (portPlugin) {
                 // Call the plugin's handler.
-                plugin->onPortRecv(&socket, request);
+                portPlugin->onPortRecv(&socket, request);
                 if (!request.empty()) {
                     // If it populated our request, then we'll save the plugin name so we can handle the response.
-                    request["plugin"] = plugin->getName();
+                    request["plugin"] = portPlugin->getName();
                 }
             } else {
                 // Otherwise, handle any default request.

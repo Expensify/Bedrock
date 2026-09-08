@@ -126,12 +126,13 @@ struct MetricPluginTest : tpunit::TestFixture {
         BedrockMetricRouter router;
         router.addPlugin(first);
         router.addPlugin(second);
-        router.record(Metric{.name = "bedrock.test", .type = MetricType::Counter, .value = 2});
+        router.record(Metric{.name = "bedrock.test", .type = MetricType::Counter, .value = 2.5});
 
         // Both exporters should receive one copy, and fan-out must preserve
         // the original counter value.
         ASSERT_EQUAL((size_t)1, first->metrics.size());
         ASSERT_EQUAL((size_t)1, second->metrics.size());
-        ASSERT_EQUAL((uint64_t)2, second->metrics[0].value);
+        ASSERT_FLOAT_EQUAL(2.5, first->metrics[0].value);
+        ASSERT_FLOAT_EQUAL(2.5, second->metrics[0].value);
     }
 } __MetricPluginTest;

@@ -12,6 +12,15 @@ namespace {
 const vector<uint64_t> HISTOGRAM_BUCKETS = {
     1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000
 };
+
+bool setSocketSendTimeout(STCPManager::Socket* socket, uint64_t timeoutMs)
+{
+    timeval timeout{
+        .tv_sec = (time_t)(timeoutMs / 1000),
+        .tv_usec = (suseconds_t)((timeoutMs % 1000) * 1000),
+    };
+    return setsockopt(socket->s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+}
 }
 
 string PrometheusMetricRegistry::_sanitizeName(const string& name)
@@ -90,7 +99,7 @@ string PrometheusMetricRegistry::_labels(const vector<pair<string, string>>& tag
     if (!extra.empty()) {
         labels.emplace_back(extra);
     }
-    return "{" + SComposeList(labels) + "}";
+    return "{" + SComposeList(labels, ",") + "}";
 }
 
 void PrometheusMetricRegistry::record(const Metric& metric)
@@ -242,14 +251,17 @@ string PrometheusMetricPlugin::getPort()
     return _listenHostPort;
 }
 
+uint64_t PrometheusMetricPlugin::getPortRequestTimeoutMs() const
+{
+    return PORT_TIMEOUT_MS;
+}
+
 void PrometheusMetricPlugin::onPortAccept(STCPManager::Socket* socket)
 {
-    uint64_t timeoutMs = PORT_TIMEOUT_MS;
-    timeval timeout{
-        .tv_sec = (time_t)(timeoutMs / 1000),
-        .tv_usec = (suseconds_t)((timeoutMs % 1000) * 1000),
-    };
-    setsockopt(socket->s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (!setSocketSendTimeout(socket, PORT_TIMEOUT_MS)) {
+        SWARN("Unable to set Prometheus socket write timeout");
+        socket->shutdown(STCPManager::Socket::CLOSED);
+    }
 }
 
 void PrometheusMetricPlugin::onPortRecv(STCPManager::Socket* socket, SData&)
@@ -281,8 +293,24 @@ void PrometheusMetricPlugin::onPortRecv(STCPManager::Socket* socket, SData&)
         response["Allow"] = "GET";
     }
     response["Connection"] = "close";
-    socket->send(response.serialize());
+    string serializedResponse = response.serialize();
+    uint64_t deadline = socket->openTime + PORT_TIMEOUT_MS * STIME_US_PER_MS;
+    uint64_t now = STimeNow();
+    if (now >= deadline) {
+        socket->shutdown(STCPManager::Socket::CLOSED);
+        return;
+    }
+    if (!setSocketSendTimeout(socket, (deadline - now + STIME_US_PER_MS - 1) / STIME_US_PER_MS)) {
+        socket->shutdown(STCPManager::Socket::CLOSED);
+        return;
+    }
+    socket->send(serializedResponse);
     while (!socket->sendBufferEmpty()) {
+        now = STimeNow();
+        if (now >= deadline ||
+            !setSocketSendTimeout(socket, (deadline - now + STIME_US_PER_MS - 1) / STIME_US_PER_MS)) {
+            break;
+        }
         size_t before = socket->sendBufferCopy().size();
         if (!socket->send() || socket->sendBufferCopy().size() >= before) {
             break;
