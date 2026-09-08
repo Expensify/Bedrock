@@ -443,13 +443,13 @@ bool SQLite::beginTransaction(SQLite::TRANSACTION_TYPE type) {
 
     SINFO("Beginning transaction - open transaction count: " << (_sharedData.openTransactionCount));
     GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
-                              .value = (uint64_t)_sharedData.openTransactionCount.load()});
+                              .value = (double)_sharedData.openTransactionCount.load()});
     uint64_t before = STimeNow();
     _insideTransaction = !SQuery(_db, "starting db transaction", "BEGIN CONCURRENT");
     if (!_insideTransaction) {
         _sharedData.openTransactionCount--;
         GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
-                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
+                                  .value = (double)_sharedData.openTransactionCount.load()});
     } else {
         GlobalRecordMetric(Metric{ .name = "bedrock.openDatabaseTransactions.opened", .type = MetricType::Counter, .value = 1 });
     }
@@ -750,7 +750,7 @@ bool SQLite::prepare(uint64_t* transactionID, string* transactionhash) {
         if (end - start > 5'000) {
             SINFO("Waited " << (end - start) << "us for commit lock.");
             // metrics: commit lock wait
-            GlobalRecordMetric(Metric{ .name = "bedrock.waitingCommitLock", .type = MetricType::Timing, .value = (uint64_t)((end - start)/1000) });
+            GlobalRecordMetric(Metric{ .name = "bedrock.waitingCommitLock", .type = MetricType::Timing, .value = (end - start) / 1000.0 });
         }
         _sharedData._commitLockTimer.start("SHARED");
         _mutexLocked = true;
@@ -878,7 +878,7 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
 
         _sharedData.openTransactionCount--;
         GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
-                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
+                                  .value = (double)_sharedData.openTransactionCount.load()});
 
         if (preCheckpointCallback != nullptr) {
             (*preCheckpointCallback)();
@@ -893,9 +893,9 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
                 auto end = STimeNow();
                 SINFO("Checkpoint with type=" << _checkpointMode << " complete with " << framesCheckpointed << " frames checkpointed of " << _sharedData.outstandingFramesToCheckpoint << " frames outstanding in " << (end - start) << "us.");
 
-                GlobalRecordMetric(Metric{ .name = "bedrock.checkpointedFrames", .type = MetricType::Gauge, .value = (uint64_t)framesCheckpointed });
-                GlobalRecordMetric(Metric{ .name = "bedrock.totalFrames", .type = MetricType::Gauge, .value = (uint64_t)_sharedData.outstandingFramesToCheckpoint });
-                GlobalRecordMetric(Metric{ .name = "bedrock.checkpointingTime", .type = MetricType::Timing, .value = (uint64_t)((end - start)/1000) });
+                GlobalRecordMetric(Metric{ .name = "bedrock.checkpointedFrames", .type = MetricType::Gauge, .value = (double)framesCheckpointed });
+                GlobalRecordMetric(Metric{ .name = "bedrock.totalFrames", .type = MetricType::Gauge, .value = (double)_sharedData.outstandingFramesToCheckpoint });
+                GlobalRecordMetric(Metric{ .name = "bedrock.checkpointingTime", .type = MetricType::Timing, .value = (end - start) / 1000.0 });
 
                 // It might not actually be 0, but we'll just let sqlite tell us what it is next time _walHookCallback runs.
                 _sharedData.outstandingFramesToCheckpoint = 0;
@@ -911,8 +911,8 @@ int SQLite::commit(const string& description, function<void()>* preCheckpointCal
         if (SContains(description, "LEADING")) {
             GlobalRecordMetric(Metric{ .name = "bedrock.multiwrite.successful.anyCommand", .type = MetricType::Counter, .value = 1 });
         }
-        GlobalRecordMetric(Metric{ .name = string("bedrock.commitedQueries.") + _journalName + ".read.enqueue", .type = MetricType::Counter, .value = (uint64_t)_readQueryCount });
-        GlobalRecordMetric(Metric{ .name = string("bedrock.commitedQueries.") + _journalName + ".write.enqueue", .type = MetricType::Counter, .value = (uint64_t)_writeQueryCount });
+        GlobalRecordMetric(Metric{ .name = string("bedrock.commitedQueries.") + _journalName + ".read.enqueue", .type = MetricType::Counter, .value = (double)_readQueryCount });
+        GlobalRecordMetric(Metric{ .name = string("bedrock.commitedQueries.") + _journalName + ".write.enqueue", .type = MetricType::Counter, .value = (double)_writeQueryCount });
         _readQueryCount = 0;
         _writeQueryCount = 0;
         _cacheHits = 0;
@@ -966,7 +966,7 @@ void SQLite::rollback() {
 
         _sharedData.openTransactionCount--;
         GlobalRecordMetric(Metric{.name = "bedrock.openDatabaseTransactions.depth", .type = MetricType::Gauge,
-                                  .value = (uint64_t)_sharedData.openTransactionCount.load()});
+                                  .value = (double)_sharedData.openTransactionCount.load()});
 
         // Finally done with this.
         _insideTransaction = false;
@@ -985,9 +985,9 @@ void SQLite::rollback() {
     }
     _queryCache.clear();
     SINFO("[performance] Transaction rollback with " << _readQueryCount << " read queries attempted, " << _writeQueryCount << " write queries attempted, " << _cacheHits << " served from cache.");
-    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.read.enqueue", .type = MetricType::Counter, .value = (uint64_t)_readQueryCount });
-    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.write.enqueue", .type = MetricType::Counter, .value = (uint64_t)_writeQueryCount });
-    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.cacheHits.enqueue", .type = MetricType::Counter, .value = (uint64_t)_cacheHits });
+    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.read.enqueue", .type = MetricType::Counter, .value = (double)_readQueryCount });
+    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.write.enqueue", .type = MetricType::Counter, .value = (double)_writeQueryCount });
+    GlobalRecordMetric(Metric{ .name = "bedrock.uncommitedQueries.cacheHits.enqueue", .type = MetricType::Counter, .value = (double)_cacheHits });
 
     _readQueryCount = 0;
     _writeQueryCount = 0;

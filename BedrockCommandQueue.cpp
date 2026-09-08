@@ -44,7 +44,7 @@ void BedrockCommandQueue::_recordDepth(const string& operation) {
         depth = _metricDepth.load();
         nextSequence = _metricSequence.load();
     } while (sequence != nextSequence);
-    GlobalRecordMetric(Metric{.name = _metricName + ".depth", .type = MetricType::Gauge, .value = depth});
+    GlobalRecordMetric(Metric{.name = _metricName + ".depth", .type = MetricType::Gauge, .value = (double)depth});
 }
 
 unique_ptr<BedrockCommand> BedrockCommandQueue::get(uint64_t waitUS, bool loggingEnabled) {

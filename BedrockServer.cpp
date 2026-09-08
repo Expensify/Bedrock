@@ -452,7 +452,7 @@ void BedrockServer::sync()
                     _syncNodeQueuedCommands.push(move(command));
                     recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
                     recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
-                                        .value = (uint64_t)_syncNodeQueuedCommands.size()});
+                                        .value = (double)_syncNodeQueuedCommands.size()});
                 } else {
                     SERROR("Unexpected sync thread commit state.");
                 }
@@ -503,7 +503,7 @@ void BedrockServer::sync()
 
                 recordMetric(Metric{.name = "bedrock.syncThread.dequeue", .type = MetricType::Counter, .value = 1});
                 recordMetric(Metric{.name = "bedrock.syncThread.depth", .type = MetricType::Gauge,
-                                    .value = (uint64_t)_syncNodeQueuedCommands.size()});
+                                    .value = (double)_syncNodeQueuedCommands.size()});
 
                 if (command->timeout() < STimeNow()) {
                     SINFO("Command '" << command->request.methodLine << "' timed out in sync thread queue, sending back to main queue.");
@@ -981,7 +981,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             _syncNodeQueuedCommands.push(move(command));
                             recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
                             recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
-                                                .value = (uint64_t)_syncNodeQueuedCommands.size()});
+                                                .value = (double)_syncNodeQueuedCommands.size()});
                         } else if (_clusterMessengerCopy && _clusterMessengerCopy->runOnPeer(*command, true)) {
                             SINFO("Escalated " << command->request.methodLine << " to leader and complete, responding.");
                             _reply(command);
@@ -1601,7 +1601,7 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
             recordMetric(Metric{
                 .name = name,
                 .type = MetricType::Timing,
-                .value = us / 1000,
+                .value = us / 1000.0,
                 .tags = move(tags),
             });
         }
@@ -1668,7 +1668,7 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
             recordMetric(Metric{
                 .name = "bedrock.request.phase.executions",
                 .type = MetricType::Counter,
-                .value = (uint64_t)metric.count,
+                .value = (double)metric.count,
                 .tags = {{"command", commandName}, {"phase", metric.phase}},
             });
         }

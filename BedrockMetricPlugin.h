@@ -16,7 +16,7 @@ enum class MetricType {
 struct Metric {
     string name;
     MetricType type{MetricType::Counter};
-    uint64_t value{0};
+    double value{0};
     vector<pair<string, string>> tags;
     uint64_t timestampUnixMs{0};
     double sampleRate{1.0};

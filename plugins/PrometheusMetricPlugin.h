@@ -23,7 +23,7 @@ class PrometheusMetricRegistry {
         double sum{0};
         uint64_t count{0};
         vector<uint64_t> buckets;
-        set<uint64_t> setValues;
+        set<double> setValues;
     };
 
     // Normalize identifiers and escape label values according to the

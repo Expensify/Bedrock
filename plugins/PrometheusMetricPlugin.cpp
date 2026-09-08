@@ -104,6 +104,8 @@ void PrometheusMetricRegistry::record(const Metric& metric)
         series.renderedName = _sanitizeName(metric.name);
         if (metric.type == MetricType::Counter && !SEndsWith(series.renderedName, "_total")) {
             series.renderedName += "_total";
+        } else if (metric.type == MetricType::Timing && !SEndsWith(series.renderedName, "_seconds")) {
+            series.renderedName += "_seconds";
         }
 
         // Normalize labels once when the series is created. Duplicate labels
@@ -184,11 +186,24 @@ string PrometheusMetricRegistry::render() const
         }
         if (type == "histogram") {
             for (size_t i = 0; i < HISTOGRAM_BUCKETS.size(); i++) {
-                output << name << "_bucket" << _labels(series.tags, "le=\"" + SToStr(HISTOGRAM_BUCKETS[i]) + "\"")
+                double bucketBoundary = HISTOGRAM_BUCKETS[i];
+                if (series.type == MetricType::Timing) {
+                    bucketBoundary /= 1000.0;
+                }
+                ostringstream boundary;
+                boundary << setprecision(15) << bucketBoundary;
+                output << name << "_bucket" << _labels(series.tags, "le=\"" + boundary.str() + "\"")
                        << " " << series.buckets[i] << "\n";
             }
             output << name << "_bucket" << _labels(series.tags, "le=\"+Inf\"") << " " << series.count << "\n";
-            output << name << "_sum" << _labels(series.tags) << " " << series.sum << "\n";
+            double sum = series.type == MetricType::Timing ? series.sum / 1000.0 : series.sum;
+            if (series.type == MetricType::Timing) {
+                ostringstream formattedSum;
+                formattedSum << setprecision(15) << sum;
+                output << name << "_sum" << _labels(series.tags) << " " << formattedSum.str() << "\n";
+            } else {
+                output << name << "_sum" << _labels(series.tags) << " " << sum << "\n";
+            }
             output << name << "_count" << _labels(series.tags) << " " << series.count << "\n";
         } else {
             output << name << _labels(series.tags) << " " << series.value << "\n";
