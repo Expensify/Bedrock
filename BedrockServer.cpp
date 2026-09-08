@@ -1654,7 +1654,7 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
     emitTiming("bedrock.upstream_request.duration", "", command->response.calcU64("upstreamTotalTime"));
 
     struct ExecutionMetricSpec {
-        size_t count;
+        int count;
         const char* phase;
     };
     const ExecutionMetricSpec executionMetrics[] = {
