@@ -1010,13 +1010,15 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                         // conflict as long as we don't commit while it's performing a transaction. This is scoped
                         // to the minimum time required.
                         bool commitSuccess = false;
+                        bool commitConflict = false;
                         uint64_t transactionID = 0;
                         string transactionHash;
                         {
                             BedrockCore::AutoTimer timer(command, isBlocking ? BedrockCommand::BLOCKING_COMMIT_WORKER : BedrockCommand::COMMIT_WORKER);
                             void (*onPrepareHandler)(SQLite& db, int64_t tableID) = nullptr;
                             bool enableOnPrepareNotifications = command->shouldEnableOnPrepareNotification(db, &onPrepareHandler);
-                            commitSuccess = core.commit(*_syncNode, transactionID, transactionHash, enableOnPrepareNotifications, onPrepareHandler);
+                            commitSuccess = core.commit(*_syncNode, transactionID, transactionHash, enableOnPrepareNotifications,
+                                                        onPrepareHandler, &commitConflict);
 
                             if (getState() != SQLiteNodeState::LEADING) {
                                 SINFO("Stopped leading while trying to commit, will retry.");
@@ -1040,12 +1042,14 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             command->complete = true;
                         } else {
                             SINFO("Conflict or state change committing " << command->request.methodLine);
-                            // metric: conflict committing <CommandName>
-                            recordMetric(Metric{
-                                .name = string("bedrock.multiwrite.conflict.") + command->request.methodLine,
-                                .type = MetricType::Counter,
-                                .value = 1
-                            });
+                            if (commitConflict) {
+                                recordMetric(Metric{
+                                    .name = "bedrock.multiwrite.conflicts",
+                                    .type = MetricType::Counter,
+                                    .value = 1,
+                                    .tags = {{"command", MetricCommandName(command->request)}},
+                                });
+                            }
                             if (_enableConflictPageLocks) {
                                 lastConflictLocation = db.getLastConflictLocation();
 
@@ -1587,61 +1591,92 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
     // Finalize timing info even for commands we won't respond to (this makes this data available in logs).
     command->finalizeTimingInfo();
 
-    // Emit full timing metrics (ms) and counts.
-    auto metricNameBase = string("bedrock.requestTime.") + command->request.methodLine + ".";
-    auto emitTiming = [&](const string& suffix, uint64_t us){
+    const string commandName = MetricCommandName(command->request);
+    auto emitTiming = [&](const string& name, const string& phase, uint64_t us) {
         if (us) {
+            vector<pair<string, string>> tags = {{"command", commandName}};
+            if (!phase.empty()) {
+                tags.emplace_back("phase", phase);
+            }
             recordMetric(Metric{
-                .name = metricNameBase + suffix,
+                .name = name,
                 .type = MetricType::Timing,
-                .value = us/1000
+                .value = us / 1000,
+                .tags = move(tags),
             });
         }
     };
-    emitTiming("prePeekTime", command->response.calcU64("prePeekTime"));
-    emitTiming("peekTime", command->response.calcU64("peekTime"));
-    emitTiming("processTime", command->response.calcU64("processTime"));
-    emitTiming("postProcessTime", command->response.calcU64("postProcessTime"));
-    emitTiming("totalTime", command->response.calcU64("totalTime"));
-    emitTiming("unaccountedTime", command->response.calcU64("unaccountedTime"));
-    emitTiming("commitWorkerTime", command->response.calcU64("commitWorkerTime"));
-    emitTiming("commitSyncTime", command->response.calcU64("commitSyncTime"));
-    emitTiming("queueWorkerTime", command->response.calcU64("queueWorkerTime"));
-    emitTiming("queueSyncTime", command->response.calcU64("queueSyncTime"));
-    emitTiming("queueBlockingTime", command->response.calcU64("queueBlockingTime"));
-    emitTiming("queuePageLockTime", command->response.calcU64("queuePageLockTime"));
-    emitTiming("blockingCommitPrePeekTime", command->response.calcU64("blockingCommitPrePeekTime"));
-    emitTiming("blockingCommitPeekTime", command->response.calcU64("blockingCommitPeekTime"));
-    emitTiming("blockingCommitProcessTime", command->response.calcU64("blockingCommitProcessTime"));
-    emitTiming("blockingCommitPostProcessTime", command->response.calcU64("blockingCommitPostProcessTime"));
-    emitTiming("blockingCommitCommitTime", command->response.calcU64("blockingCommitCommitTime"));
-    emitTiming("upstreamPeekTime", command->response.calcU64("upstreamPeekTime"));
-    emitTiming("upstreamProcessTime", command->response.calcU64("upstreamProcessTime"));
-    emitTiming("upstreamTotalTime", command->response.calcU64("upstreamTotalTime"));
-    emitTiming("upstreamUnaccountedTime", command->response.calcU64("upstreamUnaccountedTime"));
-    emitTiming("escalationTime", command->response.calcU64("escalationTime"));
 
-    // Emit counts as counters.
-    if (command->prePeekCount) {
-        recordMetric(Metric{ .name = metricNameBase + "prePeekCount", .type = MetricType::Counter, .value = (uint64_t)command->prePeekCount });
+    struct TimingMetricSpec {
+        const char* field;
+        const char* name;
+        const char* phase;
+    };
+    static constexpr TimingMetricSpec timingMetrics[] = {
+        {"prePeekTime", "bedrock.request.phase.duration", "pre_peek"},
+        {"peekTime", "bedrock.request.phase.duration", "peek"},
+        {"processTime", "bedrock.request.phase.duration", "process"},
+        {"postProcessTime", "bedrock.request.phase.duration", "post_process"},
+        {"unaccountedTime", "bedrock.request.phase.duration", "unaccounted"},
+        {"commitWorkerTime", "bedrock.request.phase.duration", "commit_worker"},
+        {"commitSyncTime", "bedrock.request.phase.duration", "commit_sync"},
+        {"queueWorkerTime", "bedrock.request.phase.duration", "queue_worker"},
+        {"queueSyncTime", "bedrock.request.phase.duration", "queue_sync"},
+        {"queueBlockingTime", "bedrock.request.phase.duration", "queue_blocking"},
+        {"queuePageLockTime", "bedrock.request.phase.duration", "queue_page_lock"},
+        {"escalationTime", "bedrock.request.phase.duration", "escalation"},
+        {"blockingCommitPrePeekTime", "bedrock.request.blocking_commit_phase.duration", "pre_peek"},
+        {"blockingCommitPeekTime", "bedrock.request.blocking_commit_phase.duration", "peek"},
+        {"blockingCommitProcessTime", "bedrock.request.blocking_commit_phase.duration", "process"},
+        {"blockingCommitPostProcessTime", "bedrock.request.blocking_commit_phase.duration", "post_process"},
+        {"blockingCommitCommitTime", "bedrock.request.blocking_commit_phase.duration", "commit"},
+        {"upstreamPeekTime", "bedrock.upstream_request.phase.duration", "peek"},
+        {"upstreamProcessTime", "bedrock.upstream_request.phase.duration", "process"},
+        {"upstreamUnaccountedTime", "bedrock.upstream_request.phase.duration", "unaccounted"},
+        {"upstreamPrePeekTime", "bedrock.upstream_request.phase.duration", "pre_peek"},
+        {"upstreamPostProcessTime", "bedrock.upstream_request.phase.duration", "post_process"},
+        {"upstreamCommitWorkerTime", "bedrock.upstream_request.phase.duration", "commit_worker"},
+        {"upstreamCommitSyncTime", "bedrock.upstream_request.phase.duration", "commit_sync"},
+        {"upstreamQueueWorkerTime", "bedrock.upstream_request.phase.duration", "queue_worker"},
+        {"upstreamQueueSyncTime", "bedrock.upstream_request.phase.duration", "queue_sync"},
+        {"upstreamQueueBlockingTime", "bedrock.upstream_request.phase.duration", "queue_blocking"},
+        {"upstreamQueuePageLockTime", "bedrock.upstream_request.phase.duration", "queue_page_lock"},
+        {"upstreamBlockingCommitPrePeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_pre_peek"},
+        {"upstreamBlockingCommitPeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_peek"},
+        {"upstreamBlockingCommitProcessTime", "bedrock.upstream_request.phase.duration", "blocking_commit_process"},
+        {"upstreamBlockingCommitPostProcessTime", "bedrock.upstream_request.phase.duration", "blocking_commit_post_process"},
+        {"upstreamBlockingCommitCommitTime", "bedrock.upstream_request.phase.duration", "blocking_commit_commit"},
+    };
+    for (const auto& metric : timingMetrics) {
+        emitTiming(metric.name, metric.phase, command->response.calcU64(metric.field));
     }
-    if (command->peekCount) {
-        recordMetric(Metric{ .name = metricNameBase + "peekCount", .type = MetricType::Counter, .value = (uint64_t)command->peekCount });
-    }
-    if (command->processCount) {
-        recordMetric(Metric{ .name = metricNameBase + "processCount", .type = MetricType::Counter, .value = (uint64_t)command->processCount });
-    }
-    if (command->postProcessCount) {
-        recordMetric(Metric{ .name = metricNameBase + "postProcessCount", .type = MetricType::Counter, .value = (uint64_t)command->postProcessCount });
+    emitTiming("bedrock.request.duration", "", command->response.calcU64("totalTime"));
+    emitTiming("bedrock.upstream_request.duration", "", command->response.calcU64("upstreamTotalTime"));
+
+    struct ExecutionMetricSpec {
+        size_t count;
+        const char* phase;
+    };
+    const ExecutionMetricSpec executionMetrics[] = {
+        {command->prePeekCount, "pre_peek"},
+        {command->peekCount, "peek"},
+        {command->processCount, "process"},
+        {command->postProcessCount, "post_process"},
+    };
+    for (const auto& metric : executionMetrics) {
+        if (metric.count) {
+            recordMetric(Metric{
+                .name = "bedrock.request.phase.executions",
+                .type = MetricType::Counter,
+                .value = (uint64_t)metric.count,
+                .tags = {{"command", commandName}, {"phase", metric.phase}},
+            });
+        }
     }
 
-    // Slow command special-case
-    if (command->response.calcU64("totalTime")/1000 > 30000) {
-        recordMetric(Metric{
-            .name = string("bedrock.slowCommand.") + command->request.methodLine + ".totalTime",
-            .type = MetricType::Timing,
-            .value = command->response.calcU64("totalTime")/1000
-        });
+    uint64_t totalTimeUS = command->response.calcU64("totalTime");
+    if (totalTimeUS > 30'000'000) {
+        emitTiming("bedrock.slow_request.duration", "", totalTimeUS);
     }
 
     // Don't reply to commands with pseudo-clients (i.e., commands that we generated by other commands, or using

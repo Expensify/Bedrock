@@ -30,3 +30,9 @@ void GlobalRecordMetric(const Metric& metric)
         router->record(metric);
     }
 }
+
+string MetricCommandName(const SData& request)
+{
+    string command = request.getVerb();
+    return command.substr(0, command.find(':'));
+}

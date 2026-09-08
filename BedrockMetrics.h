@@ -19,3 +19,7 @@ class BedrockMetricRouter {
 void SetGlobalMetricRouter(const shared_ptr<BedrockMetricRouter>& router);
 
 void GlobalRecordMetric(const Metric& metric);
+
+// Return only the canonical command verb, excluding HTTP paths and shorthand
+// command content such as `Query:<sql>`.
+string MetricCommandName(const SData& request);
