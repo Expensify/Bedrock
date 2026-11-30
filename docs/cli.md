@@ -31,6 +31,7 @@ To see a full list of Bedrock's configuration options, just run `bedrock -?` on 
 	-queryLog       <filename>  Set the query log filename (default 'queryLog.csv', SIGUSR2/SIGQUIT to enable/disable)
 	-maxJournalSize <#commits>  Number of commits to retainin the historical journal (default 1000000)
 	-hctreeExperimentalMode        Enable HC-Tree journal commits for both leaders and followers
+	-parallelCommits               Allow concurrent commits on experimental HC-Tree leaders (default: off)
 
 	Quick Start Tips:
 	-----------------
@@ -54,9 +55,9 @@ To see a full list of Bedrock's configuration options, just run `bedrock -?` on 
 
 With `-hctreeExperimentalMode`, HC-Tree nodes write leader and follower commits to `hct_journal` and do not create legacy journal tables. Existing legacy tables remain readable for synchronization. This is a one-way transition: once `hct_journal` exists, starting without the flag aborts with "cannot downgrade from hct_journal, restore from backup". To run without the flag again, restore a backup that has no `hct_journal`.
 
-Experimental HC-Tree leaders can commit ordinary transactions in parallel. A blocking writer excludes other commits from before it opens its snapshot until it commits or rolls back. Other transactions can still read and stage writes; only writers entering prepare wait for the gate. The leader broadcasts completed commits in ID order, using the dependency snapshot SQLite assigned to each commit. Experimental HC-Tree followers use up to 16 replication threads and can apply independent live commits in parallel once their snapshots are available. WAL2 and non-experimental HC-Tree followers always apply commits in ID order.
+Experimental HC-Tree leaders serialize commits unless started with `-parallelCommits`. With that flag, ordinary transactions can commit in parallel. A blocking writer excludes other commits from before it opens its snapshot until it commits or rolls back. Other transactions can still read and stage writes; only writers entering prepare wait for the gate. The leader broadcasts completed commits in ID order, using the dependency snapshot SQLite assigned to each commit. The flag has no effect on follower replay: experimental HC-Tree followers use up to 16 replication threads and can apply independent live commits in parallel once their snapshots are available. WAL2 and non-experimental HC-Tree followers always apply commits in ID order.
 
-Plugin prepare callbacks on an experimental HC-Tree leader can run concurrently. A sequence number assigned by a callback does not establish the order in which the transactions will commit.
+With parallel commits enabled, plugin prepare callbacks can run concurrently. A sequence number assigned by a callback does not establish the order in which the transactions will commit.
 
 On first initialization, the newest legacy commit is moved atomically into `hct_journal`, preserving older legacy history. With no legacy history, HC-Tree starts at its initial CID 1. Legacy-only databases also create a blank entry at ID 1, so new databases in either mode start normal commits at ID 2. Subsequent startups reuse the journal without rebasing it.
 
