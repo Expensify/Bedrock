@@ -65,6 +65,30 @@ void BedrockPlugin_TestPlugin::afterCommitCallback()
     afterCommitCount++;
 }
 
+int BedrockPlugin_TestPlugin::pauseForStandDown(unsigned, void* context, void* statement, void*)
+{
+    auto* stmt = static_cast<sqlite3_stmt*>(statement);
+    const string sql = sqlite3_sql(stmt);
+    if (sql != "COMMIT" && sql != "ROLLBACK") {
+        return 0;
+    }
+    sqlite3_trace_v2(sqlite3_db_handle(stmt), 0, nullptr, nullptr);
+    if (sql == "COMMIT") {
+        // SQLite has assigned the CID, but Bedrock has not yet queued it for broadcast.
+        auto& plugin = *static_cast<BedrockPlugin_TestPlugin*>(context);
+        unique_lock lock(plugin.handoffMutex);
+        plugin.handoffCommit = HandoffCommit::PAUSED;
+        plugin.handoffCV.notify_all();
+        const bool released = plugin.handoffCV.wait_for(lock, 15s, [&]() {
+            return plugin.handoffCommit == HandoffCommit::RELEASED;
+        });
+        if (!released) {
+            plugin.handoffCommit = HandoffCommit::IDLE;
+        }
+    }
+    return 0;
+}
+
 void BedrockPlugin_TestPlugin::waitForBlankCommitGroup()
 {
     unique_lock<mutex> lock(blankCommitMutex);
@@ -161,6 +185,7 @@ unique_ptr<BedrockCommand> BedrockPlugin_TestPlugin::getCommand(SQLiteCommand&& 
         "getjournalteststate",
         "journaltest",
         "blankcommitconflict",
+        "waitforhandoffcommit",
         "failcommit",
         "deletetestrowunreplicated",
         "testescalate",
@@ -311,7 +336,17 @@ bool TestPluginCommand::peek(SQLite& db)
         usleep(request.calc("PeekSleep") * 1000);
     }
 
-    if (request.methodLine == "journaltest") {
+    if (request.methodLine == "waitforhandoffcommit") {
+        const auto expected = request.test("released") ? BedrockPlugin_TestPlugin::HandoffCommit::RELEASED : BedrockPlugin_TestPlugin::HandoffCommit::PAUSED;
+        unique_lock lock(plugin().handoffMutex);
+        const bool reached = plugin().handoffCV.wait_for(lock, 5s, [&]() {
+            return plugin().handoffCommit == expected;
+        });
+        if (!reached) {
+            STHROW("500 Handoff commit wait timed out");
+        }
+        return true;
+    } else if (request.methodLine == "journaltest") {
         journalTest(db);
         return true;
     } else if (SStartsWith(request.methodLine, "deletetestrowunreplicated")) {
@@ -874,6 +909,9 @@ void TestPluginCommand::process(SQLite& db)
         return;
     } else if (request.methodLine == "testquery") {
         db.write(request["Query"]);
+        if (request.test("pauseForStandDown")) {
+            sqlite3_trace_v2(db.getDBHandle(), SQLITE_TRACE_PROFILE, BedrockPlugin_TestPlugin::pauseForStandDown, &plugin());
+        }
     } else if (request.methodLine == "httpstimeout") {
         response["processingNode"] = plugin().server.args["-nodeName"];
     }
@@ -925,6 +963,13 @@ void BedrockPlugin_TestPlugin::onPrepareHandler(SQLite& db, int64_t tableID)
 void BedrockPlugin_TestPlugin::stateChanged(SQLite& db, SQLiteNodeState newState)
 {
     stateChangeCount++;
+    if (newState == SQLiteNodeState::STANDINGDOWN) {
+        lock_guard lock(handoffMutex);
+        if (handoffCommit == HandoffCommit::PAUSED) {
+            handoffCommit = HandoffCommit::RELEASED;
+            handoffCV.notify_all();
+        }
+    }
     if (newState == SQLiteNodeState::SYNCHRONIZING) {
         synchronizeCount++;
     }
