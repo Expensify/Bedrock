@@ -147,6 +147,12 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
         }
         Cluster cluster(Backend::EXPERIMENTAL_HCTREE);
         ASSERT_TRUE(cluster.initialize());
+        BedrockTester& leader = *cluster.nodes[0];
+        SData marker("Query");
+        marker["Query"] = "CREATE TABLE marker(value INTEGER);";
+        leader.executeWaitVerifyContent(marker);
+        marker["Query"] = "INSERT INTO marker VALUES(0);";
+        leader.executeWaitVerifyContent(marker);
         const uint64_t boundary = writeCommits(cluster);
         verifyRows(cluster, 100, boundary);
 
@@ -166,16 +172,22 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
         ASSERT_TRUE(follower.readDB("SELECT id, hex(query) AS query, hash FROM journalEntries WHERE id <= " + SQ(boundary) + " ORDER BY id;", preserved));
         EXPECT_EQUAL(preserved.serializeToText(), before.serializeToText());
 
-        const uint64_t target = writeCommits(cluster, 100, 8);
+        writeCommits(cluster, 100, 8);
+        // This write has no dependency on the preceding inserts, even if the workers ran serially.
+        marker["Query"] = "UPDATE marker SET value = 1;";
+        leader.executeWaitVerifyContent(marker);
+        const uint64_t target = commitCount(leader);
         verifyRows(cluster, 200, target);
         EXPECT_EQUAL(follower.readDB("SELECT COUNT(*) FROM hct_journal;"), to_string(target - boundary + 1));
         EXPECT_EQUAL(follower.readDB("SELECT MAX(cid) FROM hct_journal;"), to_string(target));
         SQResult expected, actual;
         const string snapshots = "SELECT cid, snapshot FROM hct_journal WHERE cid > " + SQ(boundary) + " ORDER BY cid;";
-        ASSERT_TRUE(cluster.nodes[0]->readDB(snapshots, expected));
+        ASSERT_EQUAL(leader.readDB("SELECT snapshot < cid - 1 FROM hct_journal WHERE cid = " + SQ(target) + ";"), "1");
+        ASSERT_TRUE(leader.readDB(snapshots, expected));
         ASSERT_TRUE(follower.readDB(snapshots, actual));
         EXPECT_EQUAL(actual.serializeToText(), expected.serializeToText());
-        ASSERT_TRUE(cluster.nodes[0]->readDB(journalQuery, expected));
+        EXPECT_EQUAL(follower.readDB("SELECT value FROM marker;"), "1");
+        ASSERT_TRUE(leader.readDB(journalQuery, expected));
         ASSERT_TRUE(follower.readDB(journalQuery, actual));
         EXPECT_EQUAL(actual.serializeToText(), expected.serializeToText());
     }
