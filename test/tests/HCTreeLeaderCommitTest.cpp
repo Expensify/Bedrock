@@ -175,6 +175,26 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         EXPECT_EQUAL(db.read("SELECT value FROM t;"), "2");
     }
 
+    void checkSerialByDefault()
+    {
+        BedrockTester files({}, {}, 0, 0, 0, false);
+        SQLite db(files.getArg("-db"), 1000, 1000, 0, 0, true);
+        db.setHCTreeFollowerMode(false);
+        ASSERT_TRUE(db.beginTransaction());
+        ASSERT_TRUE(db.prepare());
+        const bool blocked = async(launch::async, [&]() {
+            SQLite other(db);
+            if (!other.beginTransaction()) {
+                return false;
+            }
+            const bool prepared = other.prepare(nullptr, nullptr, 0us);
+            other.rollback();
+            return !prepared;
+        }).get();
+        db.rollback();
+        EXPECT_TRUE(blocked);
+    }
+
     void parallelCommits()
     {
         // Native journal mode is process-wide. Other unit fixtures may be running in parallel.
@@ -184,6 +204,8 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
             return;
         }
         SQLite::hctreeExperimentalMode = true;
+        checkSerialByDefault();
+        SQLite::parallelCommits = true;
         checkGap(false);
         checkGap(true);
         checkExclusiveSnapshot();

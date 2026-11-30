@@ -24,7 +24,7 @@ struct SynchronousCommandsTest : tpunit::TestFixture
 
     void setup()
     {
-        tester = new BedrockClusterTester(ClusterSize::THREE_NODE_CLUSTER, {}, {{"-synchronousCommands", "reportcommitthread"}});
+        tester = new BedrockClusterTester(ClusterSize::THREE_NODE_CLUSTER, {}, {{"-synchronousCommands", "reportcommitthread"}, {"-parallelCommits", ""}});
     }
 
     void teardown()

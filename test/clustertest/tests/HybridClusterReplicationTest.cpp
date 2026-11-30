@@ -41,6 +41,9 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
                 if (backends[i] == Backend::EXPERIMENTAL_HCTREE) {
                     args["-hctreeExperimentalMode"] = "";
                 }
+                if (i == 0) {
+                    args["-parallelCommits"] = "";
+                }
                 nodes.push_back(make_unique<BedrockTester>(args, list<string>{}, 0, 0, 0, false));
                 nodes.back()->remoteMode = true;
             }

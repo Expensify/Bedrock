@@ -88,7 +88,7 @@ struct HCTreeJournalModeTest : tpunit::TestFixture
         if (!BedrockTester::ENABLE_HCTREE) {
             return;
         }
-        BedrockClusterTester cluster(ClusterSize::THREE_NODE_CLUSTER);
+        BedrockClusterTester cluster(ClusterSize::THREE_NODE_CLUSTER, {}, {{"-parallelCommits", ""}});
         auto& leader = cluster.getTester(0);
         auto& successor = cluster.getTester(1);
         ASSERT_TRUE(leader.waitForState("LEADING"));
