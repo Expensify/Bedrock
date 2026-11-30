@@ -404,6 +404,7 @@ private:
 
     // This is set only once at startup to enable experimental HC-Tree behavior on HC-Tree databases.
     static atomic<bool> hctreeExperimentalMode;
+    static bool parallelCommits;
 
     bool isExperimentalHCTree() const;
 
@@ -482,7 +483,7 @@ public:
         // in the journal at startup may get dropped.
         atomic<uint64_t> commitCount;
 
-        // On a native leader, every committer takes admission exclusively before acquiring commitLock, then releases admission.
+        // With parallel leader commits enabled, every committer takes admission exclusively before acquiring commitLock, then releases admission.
         // This means that when all transactions trying to commit are parallel transactions, they all serialize "getting in line" (note: despite
         // the anlogy, there is not a strict order in which a pool of parallel transactions will finally write) to commit one at a time through this
         // mutex, but once they have gotten through that gate, they can all proceed in parallel.
@@ -494,7 +495,7 @@ public:
         timed_mutex leaderCommitAdmission;
 
         // Blocking writers take this exclusively before BEGIN. Ordinary writers take it at prepare:
-        // shared on native leaders, exclusively for serial commits. Parallel follower replay skips it.
+        // shared for parallel leader commits, exclusively for serial commits. Parallel follower replay skips it.
         shared_timed_mutex commitLock;
 
         // If set to false, this prevents any thread from being able to commit to the DB.
@@ -618,6 +619,7 @@ private:
 
     shared_lock<shared_timed_mutex> _sharedCommitLock{_sharedData.commitLock, defer_lock};
     unique_lock<shared_timed_mutex> _exclusiveCommitLock{_sharedData.commitLock, defer_lock};
+    bool useParallelLeaderCommits() const;
     bool lockLeaderCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr = nullptr);
 
     atomic<int64_t> _lastConflictPage = 0;

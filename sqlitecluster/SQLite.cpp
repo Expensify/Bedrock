@@ -21,10 +21,16 @@
 atomic<bool> SQLite::enableTrace(false);
 atomic<int64_t> SQLite::journalZstdDictionaryID(0);
 atomic<bool> SQLite::hctreeExperimentalMode(false);
+bool SQLite::parallelCommits = false;
 
 bool SQLite::isExperimentalHCTree() const
 {
     return _hctree && hctreeExperimentalMode;
+}
+
+bool SQLite::useParallelLeaderCommits() const
+{
+    return parallelCommits && isExperimentalHCTree() && !_sharedData.hctreeFollowerMode;
 }
 
 // Bedrock stores GUID:SHA1 followed by a colon and the query bytes in HC-Tree's opaque journal payload.
@@ -835,7 +841,7 @@ bool SQLite::beginTransaction(SQLite::TRANSACTION_TYPE type, bool beginOnly)
     if (type == TRANSACTION_TYPE::EXCLUSIVE) {
         beginWriteTransaction();
         try {
-            if (isExperimentalHCTree() && !_sharedData.hctreeFollowerMode) {
+            if (useParallelLeaderCommits()) {
                 lockLeaderCommit(type, nullopt);
             } else {
                 const auto commitLockWaitStart = chrono::steady_clock::now();
@@ -1164,8 +1170,7 @@ bool SQLite::writeLocalUnreplicated(const string& query)
     bool commitFailed = false;
     {
         unique_lock<decltype(_sharedData.commitLock)> commitLock(_sharedData.commitLock, defer_lock);
-        const bool nativeLeader = isExperimentalHCTree() && !_sharedData.hctreeFollowerMode;
-        if (!(nativeLeader ? lockLeaderCommit(TRANSACTION_TYPE::SHARED, 100ms) : commitLock.try_lock_for(100ms))) {
+        if (!(useParallelLeaderCommits() ? lockLeaderCommit(TRANSACTION_TYPE::SHARED, 100ms) : commitLock.try_lock_for(100ms))) {
             SQuery(_db, "ROLLBACK");
             return false;
         }
@@ -1393,7 +1398,7 @@ bool SQLite::prepare(uint64_t* transactionID, string* transactionhash, chrono::m
 
     // Even a blank transaction writes a journal entry. Register before acquiring commitLock.
     beginWriteTransaction();
-    if (!_exclusiveCommitLock.owns_lock() && isExperimentalHCTree() && !_sharedData.hctreeFollowerMode) {
+    if (!_exclusiveCommitLock.owns_lock() && useParallelLeaderCommits()) {
         if (!lockLeaderCommit(TRANSACTION_TYPE::SHARED, commitLockTimeout, abortPtr)) {
             return false;
         }
