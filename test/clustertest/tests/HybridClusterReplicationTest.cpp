@@ -174,7 +174,7 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
 
         writeCommits(cluster, 100, 8);
         // This write has no dependency on the preceding inserts, even if the workers ran serially.
-        marker["Query"] = "UPDATE marker SET value = 1;";
+        marker["Query"] = "UPDATE marker SET value = 1 WHERE value = 0;";
         leader.executeWaitVerifyContent(marker);
         const uint64_t target = commitCount(leader);
         verifyRows(cluster, 200, target);
