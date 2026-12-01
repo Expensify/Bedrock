@@ -71,6 +71,7 @@ struct LibStuff : tpunit::TestFixture
                                      TEST(LibStuff::testSQueryBoundParameters),
                                      TEST(LibStuff::testSQueryBoundParameterInjections),
                                      TEST(LibStuff::testReadRejectsWrites),
+                                     TEST(LibStuff::testInterruptedWriteAllowsNonDeterministicReads),
                                      TEST(LibStuff::SRedactSensitiveValuesTest),
                                      TEST(LibStuff::SComposeHTTPTest),
                                      TEST(LibStuff::testEncodeDecodeURIComponent),
@@ -1536,6 +1537,32 @@ struct LibStuff : tpunit::TestFixture
         db.rollback();
         ASSERT_TRUE(db.read("SELECT GROUP_CONCAT(name) FROM users;", result));
         ASSERT_EQUAL("alice", result[0][0]);
+    }
+
+    void testInterruptedWriteAllowsNonDeterministicReads()
+    {
+        // Given a DB handle whose write was interrupted by a timeout
+        TempDBFile dbFile;
+        SQLite db(dbFile.filename, 1000, 1000, 1);
+        db.beginTransaction(SQLite::TRANSACTION_TYPE::EXCLUSIVE);
+        db.write("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);");
+        db.prepare();
+        db.commit();
+        db.beginTransaction(SQLite::TRANSACTION_TYPE::EXCLUSIVE);
+        db.setTimeout(1);
+        usleep(1000);
+        ASSERT_THROW(db.write("INSERT INTO users VALUES (1, 'alice');"), SQLite::timeout_error);
+        db.clearTimeout();
+        db.rollback();
+
+        // When a later transaction on the same handle reads with a non-deterministic function
+        SQResult result;
+        db.beginTransaction(SQLite::TRANSACTION_TYPE::SHARED);
+        bool readSucceeded = db.read("SELECT CURRENT_TIMESTAMP;", result);
+        db.rollback();
+
+        // Then the read is allowed, since it is not a write
+        ASSERT_TRUE(readSucceeded);
     }
 
     void SRedactSensitiveValuesTest()
