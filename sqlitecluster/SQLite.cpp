@@ -1286,17 +1286,16 @@ bool SQLite::_writeIdempotent(const string& query, const map<string, Parameter>&
     } else {
         resultCode = SQuery(_db, query, result, 2000 * STIME_US_PER_MS, false, nullptr, params, &expandedSql);
     }
+    _currentlyWriting = false;
 
     // If we got a constraints error, throw that.
     if (resultCode == SQLITE_CONSTRAINT) {
-        _currentlyWriting = false;
         throw constraint_error(sqlite3_extended_errcode(_db), sqlite3_errmsg(_db));
     }
 
     _writeElapsed += STimeNow() - before;
     _checkInterruptErrors("SQLite::write"s);
     if (resultCode) {
-        _currentlyWriting = false;
         return false;
     }
 
@@ -1311,7 +1310,6 @@ bool SQLite::_writeIdempotent(const string& query, const map<string, Parameter>&
         _uncommittedQuery += expandedSql;
     }
 
-    _currentlyWriting = false;
     return true;
 }
 
