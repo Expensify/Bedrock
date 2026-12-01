@@ -543,7 +543,7 @@ void SQLiteNode::_sendOutstandingTransactions()
         transaction["ID"] = to_string(id);
         transaction["NewCount"] = transaction["ID"];
         transaction["NewHash"] = i.second.hash;
-        transaction["Snapshot"] = to_string(i.second.snapshot);
+        transaction["Snapshot"] = to_string(_db.useParallelLeaderCommits() ? i.second.snapshot : id - 1);
         transaction["leaderSendTime"] = sendTime;
         transaction.content = move(i.second.query);
 
