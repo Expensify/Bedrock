@@ -56,6 +56,12 @@ public:
     atomic<uint64_t> stateChangeCount{0};
     atomic<uint64_t> synchronizeCount{0};
 
+    enum class HandoffCommit { IDLE, PAUSED, RELEASED };
+    HandoffCommit handoffCommit = HandoffCommit::IDLE;
+    mutex handoffMutex;
+    condition_variable handoffCV;
+    static int pauseForStandDown(unsigned, void* context, void* statement, void*);
+
     // Stage three disjoint writes against the same read snapshot before allowing any of them to commit.
     void waitForBlankCommitGroup();
 

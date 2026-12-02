@@ -11,6 +11,7 @@ struct HCTreeJournalModeTest : tpunit::TestFixture
     HCTreeJournalModeTest()
         : tpunit::TestFixture("HCTreeJournalMode",
                               TEST(HCTreeJournalModeTest::leaderFailover),
+                              TEST(HCTreeJournalModeTest::standDownWithCommitGap),
                               TEST(HCTreeJournalModeTest::initializationPreservesHistory),
                               TEST(HCTreeJournalModeTest::rejectsDowngrade),
                               TEST(HCTreeJournalModeTest::rejectsJournalGap),
@@ -80,6 +81,52 @@ struct HCTreeJournalModeTest : tpunit::TestFixture
         ASSERT_TRUE(first.waitForStatusTerm("commitCount", to_string(secondCID)));
         verifyHCTreeCommit(first, secondCID);
         EXPECT_EQUAL(first.readDB("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'journal%';"), "0");
+    }
+
+    void standDownWithCommitGap()
+    {
+        if (!BedrockTester::ENABLE_HCTREE) {
+            return;
+        }
+        BedrockClusterTester cluster(ClusterSize::THREE_NODE_CLUSTER, {}, {{"-parallelCommits", ""}});
+        auto& leader = cluster.getTester(0);
+        auto& successor = cluster.getTester(1);
+        ASSERT_TRUE(leader.waitForState("LEADING"));
+        ASSERT_TRUE(successor.waitForState("FOLLOWING"));
+        const auto before = commitCount(leader);
+        ASSERT_TRUE(successor.waitForStatusTerm("commitCount", to_string(before)));
+
+        SData first("testquery");
+        first["Query"] = "INSERT INTO test VALUES(101, 'paused');";
+        first["pauseForStandDown"] = "true";
+        first["Connection"] = "forget";
+        leader.executeWaitVerifyContent(first, "202");
+        SData wait("waitforhandoffcommit");
+        leader.executeWaitVerifyContent(wait);
+
+        SData second("Query");
+        second["Query"] = "INSERT INTO test VALUES(102, 'finished');";
+        const auto responses = leader.executeWaitMultipleData({second}, 1);
+        ASSERT_EQUAL(responses.size(), 1ul);
+        ASSERT_EQUAL(responses.front().methodLine, "200 OK");
+        ASSERT_EQUAL(responses.front()["commitCount"], to_string(before + 2));
+        ASSERT_EQUAL(commitCount(leader), before);
+
+        // The STANDINGDOWN notification releases the paused commit during the real role transition.
+        SData demote("SetPriority");
+        demote["priority"] = "50";
+        leader.executeWaitVerifyContent(demote, "200", true);
+        ASSERT_TRUE(successor.waitForState("LEADING"));
+        ASSERT_TRUE(leader.waitForState("FOLLOWING"));
+        wait["released"] = "true";
+        leader.executeWaitVerifyContent(wait);
+        ASSERT_EQUAL(commitCount(successor), before + 2);
+        ASSERT_EQUAL(successor.readDB("SELECT COUNT(*) FROM journalEntries WHERE id BETWEEN " + SQ(before + 1) +
+                                      " AND " + SQ(before + 2) + " AND hash != '';"), "2");
+        ASSERT_EQUAL(successor.readDB("SELECT COUNT(*) FROM test WHERE (id = 101 AND value = 'paused') OR (id = 102 AND value = 'finished');"), "2");
+        second["Query"] = "INSERT INTO test VALUES(103, 'after handoff');";
+        successor.executeWaitVerifyContent(second);
+        ASSERT_EQUAL(commitCount(successor), before + 3);
     }
 
     void initializationPreservesHistory()
