@@ -486,7 +486,7 @@ public:
 
         // With parallel leader commits enabled, every committer takes admission exclusively before acquiring commitLock, then releases admission.
         // This means that when all transactions trying to commit are parallel transactions, they all serialize "getting in line" (note: despite
-        // the anlogy, there is not a strict order in which a pool of parallel transactions will finally write) to commit one at a time through this
+        // the analogy, there is not a strict order in which a pool of parallel transactions will finally write) to commit one at a time through this
         // mutex, but once they have gotten through that gate, they can all proceed in parallel.
         // However, for exclusive transactions, what happens here is that this blocks other shared transactions from getting in line until the
         // exclusive transaction has its unique lock on commitLock.
