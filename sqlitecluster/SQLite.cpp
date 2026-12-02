@@ -2175,7 +2175,7 @@ Iterator SQLite::SharedData::advanceContiguousCommits(Iterator first, Iterator e
     CommitID contiguous = commitCount;
     while (first != end && first->first == contiguous + 1) {
         contiguous = first->first;
-        const string& hash = std::invoke(getHash, first->second);
+        const string& hash = invoke(getHash, first->second);
         if (!hash.empty()) {
             hashCommitID = contiguous;
             lastCommittedHash = hash;
@@ -2200,7 +2200,7 @@ void SQLite::SharedData::recordReplicationCommit(uint64_t commitID, const string
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     SASSERT(commitID > commitCount);
     SASSERT(_outOfOrderCommits.emplace(commitID, commitHash).second);
-    const auto firstGap = advanceContiguousCommits(_outOfOrderCommits.begin(), _outOfOrderCommits.end(), std::identity{});
+    const auto firstGap = advanceContiguousCommits(_outOfOrderCommits.begin(), _outOfOrderCommits.end(), identity{});
     _outOfOrderCommits.erase(_outOfOrderCommits.begin(), firstGap);
 }
 
