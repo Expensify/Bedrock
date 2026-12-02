@@ -404,7 +404,7 @@ private:
 
     // This is set only once at startup to enable experimental HC-Tree behavior on HC-Tree databases.
     static atomic<bool> hctreeExperimentalMode;
-    static bool parallelCommits;
+    static atomic<bool> parallelCommits;
 
     bool isExperimentalHCTree() const;
     bool useParallelLeaderCommits() const;
@@ -620,6 +620,7 @@ private:
 
     shared_lock<shared_timed_mutex> _sharedCommitLock{_sharedData.commitLock, defer_lock};
     unique_lock<shared_timed_mutex> _exclusiveCommitLock{_sharedData.commitLock, defer_lock};
+    bool isNativeLeader() const;
     bool lockLeaderCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr = nullptr);
 
     atomic<int64_t> _lastConflictPage = 0;

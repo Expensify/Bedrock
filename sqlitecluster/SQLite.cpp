@@ -21,16 +21,21 @@
 atomic<bool> SQLite::enableTrace(false);
 atomic<int64_t> SQLite::journalZstdDictionaryID(0);
 atomic<bool> SQLite::hctreeExperimentalMode(false);
-bool SQLite::parallelCommits = false;
+atomic<bool> SQLite::parallelCommits(false);
 
 bool SQLite::isExperimentalHCTree() const
 {
     return _hctree && hctreeExperimentalMode;
 }
 
+bool SQLite::isNativeLeader() const
+{
+    return isExperimentalHCTree() && !_sharedData.hctreeFollowerMode;
+}
+
 bool SQLite::useParallelLeaderCommits() const
 {
-    return parallelCommits && isExperimentalHCTree() && !_sharedData.hctreeFollowerMode;
+    return parallelCommits && isNativeLeader();
 }
 
 // Bedrock stores GUID:SHA1 followed by a colon and the query bytes in HC-Tree's opaque journal payload.
@@ -1471,9 +1476,8 @@ bool SQLite::prepare(uint64_t* transactionID, string* transactionhash, chrono::m
     }
 
     // SQLite assigns a native leader's CID at commit time. Followers replay the ID assigned by their leader.
-    const bool nativeLeader = isExperimentalHCTree() && !_sharedData.hctreeFollowerMode;
     const uint64_t commitCount = _sharedData.commitCount;
-    const CommitID commitID = _replicationInfo.has_value() ? _replicationInfo.value().commitID : (nativeLeader ? 0 : commitCount + 1);
+    const CommitID commitID = _replicationInfo.has_value() ? _replicationInfo.value().commitID : (isNativeLeader() ? 0 : commitCount + 1);
     if (_replicationInfo.has_value() && !parallelFollower && commitID != commitCount + 1) {
         STHROW("Replication commit ID is not contiguous");
     }
