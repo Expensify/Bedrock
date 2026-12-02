@@ -536,6 +536,8 @@ public:
 
 private:
         CommittedTransactions _committedTransactions;
+        template<typename Iterator, typename GetHash>
+        Iterator advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash);
 
         // Map of commit ID to hash for non-contiguous commits passed the commitCount that are waiting on earlier commits to arrive.
         // Commits are automatically removed from the beginning when they become part of the contiguous journal.

@@ -2231,22 +2231,30 @@ void SQLite::SharedData::initializeCommitState(const CommitState& state)
     lastCommittedHash = state.hash;
 }
 
+template<typename Iterator, typename GetHash>
+Iterator SQLite::SharedData::advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash)
+{
+    CommitID contiguous = commitCount;
+    while (first != end && first->first == contiguous + 1) {
+        contiguous = first->first;
+        const string& hash = std::invoke(getHash, first->second);
+        if (!hash.empty()) {
+            hashCommitID = contiguous;
+            lastCommittedHash = hash;
+        }
+        ++first;
+    }
+    commitCount = contiguous;
+    return first;
+}
+
 void SQLite::SharedData::recordLocalCommit(CommitID id, CommittedTransaction transaction)
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
-    CommitID contiguous = commitCount;
-    SASSERT(id > contiguous);
+    SASSERT(id > commitCount);
     auto [it, inserted] = _committedTransactions.emplace(id, move(transaction));
     SASSERT(inserted);
-    while (it != _committedTransactions.end() && it->first == contiguous + 1) {
-        contiguous = it->first;
-        if (!it->second.hash.empty()) {
-            hashCommitID = contiguous;
-            lastCommittedHash = it->second.hash;
-        }
-        ++it;
-    }
-    commitCount = contiguous;
+    advanceContiguousCommits(it, _committedTransactions.end(), &CommittedTransaction::hash);
 }
 
 void SQLite::SharedData::recordReplicationCommit(uint64_t commitID, const string& commitHash)
@@ -2254,15 +2262,8 @@ void SQLite::SharedData::recordReplicationCommit(uint64_t commitID, const string
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     SASSERT(commitID > commitCount);
     SASSERT(_outOfOrderCommits.emplace(commitID, commitHash).second);
-    while (!_outOfOrderCommits.empty() && _outOfOrderCommits.begin()->first == commitCount + 1) {
-        const auto& entry = *_outOfOrderCommits.begin();
-        if (!entry.second.empty()) {
-            hashCommitID = entry.first;
-            lastCommittedHash = entry.second;
-        }
-        _outOfOrderCommits.erase(_outOfOrderCommits.begin());
-        commitCount++;
-    }
+    const auto firstGap = advanceContiguousCommits(_outOfOrderCommits.begin(), _outOfOrderCommits.end(), std::identity{});
+    _outOfOrderCommits.erase(_outOfOrderCommits.begin(), firstGap);
 }
 
 void SQLite::SharedData::discardOutOfOrderCommits()
