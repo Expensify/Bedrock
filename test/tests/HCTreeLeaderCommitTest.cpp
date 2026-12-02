@@ -106,11 +106,13 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         const auto deadline = chrono::steady_clock::now() + 2s;
         while (!admissionClosed && chrono::steady_clock::now() < deadline) {
             late.beginTransaction();
+            SQLite::resetCommitLockWait();
             admissionClosed = !late.prepare(nullptr, nullptr, 50ms);
             late.rollback();
             this_thread::yield();
         }
         EXPECT_TRUE(admissionClosed);
+        EXPECT_GREATER_THAN(SQLite::getCommitLockWait(), 0ull);
         EXPECT_TRUE(blocking.wait_for(0ms) == future_status::timeout);
         pause.resume.set_value();
         EXPECT_EQUAL(first.get(), conflict ? SQLITE_BUSY_SNAPSHOT : SQLITE_OK);
