@@ -622,8 +622,9 @@ private:
 
     shared_lock<shared_timed_mutex> _sharedCommitLock{_sharedData.commitLock, defer_lock};
     unique_lock<shared_timed_mutex> _exclusiveCommitLock{_sharedData.commitLock, defer_lock};
+    chrono::steady_clock::time_point _sharedCommitLockStart;
     bool isNativeLeader() const;
-    bool lockLeaderCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr = nullptr);
+    bool lockCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr = nullptr);
 
     atomic<int64_t> _lastConflictPage = 0;
     atomic<string> _lastConflictLocation;

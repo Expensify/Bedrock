@@ -719,8 +719,10 @@ void SQLite::finishWriteTransaction()
     }
     _isWriteTransaction = false;
     if (_sharedCommitLock.owns_lock()) {
+        _commitLockElapsed = chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - _sharedCommitLockStart).count();
         _sharedCommitLock.unlock();
     } else if (_exclusiveCommitLock.owns_lock()) {
+        _commitLockElapsed = _sharedData._commitLockTimer.stop();
         _exclusiveCommitLock.unlock();
     }
     if (_sharedData.openWriteTransactionCount.fetch_sub(1) == 1) {
@@ -728,28 +730,36 @@ void SQLite::finishWriteTransaction()
     }
 }
 
-bool SQLite::lockLeaderCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr)
+bool SQLite::lockCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr)
 {
     SASSERT(_isWriteTransaction);
+    const bool parallelLeader = useParallelLeaderCommits();
+    const bool interruptibleBegin = parallelLeader && !lockTimeout.has_value();
+    if (!lockTimeout.has_value() && isSyncThread) {
+        lockTimeout = 5s;
+    }
     const auto start = chrono::steady_clock::now();
     const auto deadline = lockTimeout.has_value() ? start + lockTimeout.value() : chrono::steady_clock::time_point::max();
+    const auto priorWait = _commitLockWait;
     const auto acquire = [&](auto& lock) {
-        if (!lock.try_lock()) {
-            while (!lock.try_lock_until(min(deadline, chrono::steady_clock::now() + 100ms))) {
-                if (abortPtr && abortPtr->load()) {
-                    return false;
-                }
-                if (!lockTimeout.has_value()) {
-                    _checkInterruptErrors("waiting to begin leader transaction");
-                }
-                const auto now = chrono::steady_clock::now();
-                if (now >= deadline) {
-                    return false;
-                }
-                if (!lockTimeout.has_value() && isSyncThread && now - start >= 5s) {
-                    STHROW("512 Internal Lock Timeout");
-                }
+        bool locked = lock.try_lock();
+        while (!locked) {
+            const auto before = chrono::steady_clock::now();
+            if (interruptibleBegin) {
+                _checkInterruptErrors("waiting to begin leader transaction");
             }
+            if (before >= deadline || (abortPtr && abortPtr->load())) {
+                return false;
+            }
+            if (interruptibleBegin || abortPtr) {
+                locked = lock.try_lock_until(min(deadline, before + 100ms));
+            } else if (lockTimeout.has_value()) {
+                locked = lock.try_lock_until(deadline);
+            } else {
+                lock.lock();
+                locked = true;
+            }
+            _commitLockWait += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - before).count();
         }
         if (abortPtr && abortPtr->load()) {
             lock.unlock();
@@ -758,15 +768,26 @@ bool SQLite::lockLeaderCommit(TRANSACTION_TYPE type, optional<chrono::microsecon
         return true;
     };
 
-    // A registered writer must be able to finish even while exclusiveLockDB() holds writeLock.
-    unique_lock admission(_sharedData.leaderCommitAdmission, defer_lock);
-    if (!acquire(admission)) {
+    const bool shared = parallelLeader && type == TRANSACTION_TYPE::SHARED;
+    bool acquired = false;
+    {
+        unique_lock admission(_sharedData.leaderCommitAdmission, defer_lock);
+        if (!parallelLeader || acquire(admission)) {
+            acquired = shared ? acquire(_sharedCommitLock) : acquire(_exclusiveCommitLock);
+        }
+    }
+    if (!acquired) {
+        SINFO((abortPtr && abortPtr->load() ? "Aborted" : "Timed out") << " waiting for commit lock after " << _commitLockWait - priorWait << "us.");
         return false;
     }
-    if (!(type == TRANSACTION_TYPE::EXCLUSIVE ? acquire(_exclusiveCommitLock) : acquire(_sharedCommitLock))) {
-        return false;
+    if (shared) {
+        _sharedCommitLockStart = chrono::steady_clock::now();
+    } else {
+        _sharedData._commitLockTimer.start(type == TRANSACTION_TYPE::EXCLUSIVE ? "EXCLUSIVE" : "SHARED");
     }
-    _commitLockWait += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - start).count();
+    if (_commitLockWait != priorWait) {
+        SINFO("Waited " << _commitLockWait - priorWait << "us for commit lock.");
+    }
     return true;
 }
 
@@ -846,25 +867,13 @@ bool SQLite::beginTransaction(SQLite::TRANSACTION_TYPE type, bool beginOnly)
     if (type == TRANSACTION_TYPE::EXCLUSIVE) {
         beginWriteTransaction();
         try {
-            if (useParallelLeaderCommits()) {
-                lockLeaderCommit(type, nullopt);
-            } else {
-                const auto commitLockWaitStart = chrono::steady_clock::now();
-                if (isSyncThread) {
-                    if (!_exclusiveCommitLock.try_lock_for(5s)) {
-                        SWARN("Failed to acquire commit lock in sync thread exclusive transaction!");
-                        STHROW("512 Internal Lock Timeout");
-                    }
-                } else {
-                    _exclusiveCommitLock.lock();
-                }
-                _commitLockWait += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - commitLockWaitStart).count();
+            if (!lockCommit(type, nullopt)) {
+                STHROW("512 Internal Lock Timeout");
             }
         } catch (...) {
             finishWriteTransaction();
             throw;
         }
-        _sharedData._commitLockTimer.start("EXCLUSIVE");
     }
 
     // We actively track transaction counts incrementing and decrementing to log the number of active open transactions at any given moment.
@@ -1172,17 +1181,12 @@ bool SQLite::writeLocalUnreplicated(const string& query)
         return false;
     }
 
-    bool commitFailed = false;
-    {
-        unique_lock<decltype(_sharedData.commitLock)> commitLock(_sharedData.commitLock, defer_lock);
-        if (!(useParallelLeaderCommits() ? lockLeaderCommit(TRANSACTION_TYPE::SHARED, 100ms) : commitLock.try_lock_for(100ms))) {
-            SQuery(_db, "ROLLBACK");
-            return false;
-        }
-        commitFailed = (_hctree && hctreeExperimentalMode) ? sqlite3_hct_journal_local_commit(_db) : SQuery(_db, "COMMIT");
+    if (!lockCommit(TRANSACTION_TYPE::SHARED, 100ms)) {
+        SQuery(_db, "ROLLBACK");
+        return false;
     }
-
-    if (commitFailed) {
+    const int rc = isExperimentalHCTree() ? sqlite3_hct_journal_local_commit(_db) : SQuery(_db, "COMMIT");
+    if (rc != SQLITE_OK) {
         SQuery(_db, "ROLLBACK");
         return false;
     }
@@ -1403,69 +1407,9 @@ bool SQLite::prepare(uint64_t* transactionID, string* transactionhash, chrono::m
 
     // Even a blank transaction writes a journal entry. Register before acquiring commitLock.
     beginWriteTransaction();
-    if (!_exclusiveCommitLock.owns_lock() && useParallelLeaderCommits()) {
-        if (!lockLeaderCommit(TRANSACTION_TYPE::SHARED, commitLockTimeout, abortPtr)) {
-            return false;
-        }
-    } else if (!_exclusiveCommitLock.owns_lock() && !parallelFollower) {
-        auto start = chrono::steady_clock::now();
-        auto finalLockTimeout = start + commitLockTimeout;
-        auto nextLockTimeout = start + min(commitLockTimeout, 1'000'000us);
-
-        if (abortPtr) {
-            setAbortRef(*abortPtr);
-        }
-
-        bool lockAcquired = false;
-        lockAcquired = _exclusiveCommitLock.try_lock();
-        bool waited = true;
-        if (lockAcquired) {
-            // If we never waited at all, we record that.
-            waited = false;
-        }
-        while (!lockAcquired) {
-            lockAcquired = _exclusiveCommitLock.try_lock_until(nextLockTimeout);
-            if (lockAcquired || chrono::steady_clock::now() >= finalLockTimeout) {
-                break;
-            }
-
-            if (_shouldAbortPtr && *_shouldAbortPtr) {
-                break;
-            }
-
-            nextLockTimeout += 1s;
-            if (nextLockTimeout > finalLockTimeout) {
-                nextLockTimeout = finalLockTimeout;
-            }
-        }
-        auto elapsed = chrono::steady_clock::now() - start;
-        _commitLockWait += chrono::duration_cast<chrono::microseconds>(elapsed).count();
-
-        bool abortPtrWasSet = _shouldAbortPtr && *_shouldAbortPtr;
-        if (abortPtr) {
-            clearAbortRef();
-        }
-
-        if (abortPtrWasSet) {
-            SINFO("Transaction was aborted while waiting for commitLock acquisition.");
-
-            // It's possible for us to get the lock, and also the caller sets the abort flag at the same time.
-            if (lockAcquired) {
-                _exclusiveCommitLock.unlock();
-            }
-            return false;
-        } else if (!lockAcquired) {
-            SINFO("Timed out after " << chrono::duration_cast<chrono::microseconds>(commitLockTimeout).count()
-                  << "us waiting for commit lock.");
-            return false;
-        }
-
-        if (waited) {
-            SINFO("Waited " << chrono::duration_cast<chrono::microseconds>(elapsed) << " for commit lock.");
-        } else {
-            SINFO("Acquired commit lock immediately.");
-        }
-        _sharedData._commitLockTimer.start("SHARED");
+    if (!_exclusiveCommitLock.owns_lock() && !parallelFollower &&
+        !lockCommit(TRANSACTION_TYPE::SHARED, commitLockTimeout, abortPtr ? abortPtr : _shouldAbortPtr)) {
+        return false;
     }
 
     // We pass the journal number selected to the handler so that a caller can utilize the
@@ -1648,9 +1592,6 @@ int SQLite::commit(uint64_t& journalCommitID, const string& description, const s
         }
 
         _commitElapsed += STimeNow() - before;
-        if (_exclusiveCommitLock.owns_lock()) {
-            _commitLockElapsed += _sharedData._commitLockTimer.stop();
-        }
         _totalTransactionElapsed = _transactionTimer.stop();
         if (journalCommitID) {
             if (_replicationInfo.has_value()) {
@@ -1790,9 +1731,6 @@ void SQLite::rollback(const string& commandName)
         _uncommittedHash.clear();
         _uncommittedQuery.clear();
 
-        if (_exclusiveCommitLock.owns_lock()) {
-            _commitLockElapsed += _sharedData._commitLockTimer.stop();
-        }
         finishWriteTransaction();
     } else {
         // Stop the timer without storing the time spent since transaction as already rolled back.
