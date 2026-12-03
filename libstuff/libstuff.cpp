@@ -2514,7 +2514,8 @@ string SEncodeBase64(string_view bufferString)
 }
 
 // --------------------------------------------------------------------------
-size_t SGetBase64DecodedSize(string_view buffer)
+// Returns the number of bytes the base64 input decodes to, or 0 when it isn't valid base64.
+static size_t SGetBase64DecodedSize(string_view buffer)
 {
     size_t digitCount = 0;
     size_t paddingCount = 0;
@@ -2548,6 +2549,11 @@ size_t SGetBase64DecodedSize(string_view buffer)
         return 0;
     }
     return digitCount / 4 * 3 - paddingCount;
+}
+
+bool SVerifyBase64(string_view buffer)
+{
+    return SGetBase64DecodedSize(buffer) > 0;
 }
 
 string SDecodeBase64(const unsigned char* buffer, size_t size)
