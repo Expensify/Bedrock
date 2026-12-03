@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 #include <zlib.h>
 
-#include <mbedtls/aes.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
@@ -2191,26 +2191,40 @@ string SGetPeerName(int s)
 }
 
 // --------------------------------------------------------------------------
-string SAESEncrypt(const string& buffer, const string& ivStr, const string& key)
+// Runs AES-256-CBC over input, which must be a whole number of blocks, and leaves iv set to the last ciphertext block.
+static string SAESCryptCBC(const string& input, unsigned char* iv, const string& key, bool isEncrypt)
 {
     SASSERT(key.size() == SAES_KEY_SIZE);
+    const unique_ptr<EVP_CIPHER_CTX, void (*)(EVP_CIPHER_CTX*)> context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    string output(input.size(), '\0');
+    int updateSize = 0;
+    int finalSize = 0;
+    if (!context ||
+        EVP_CipherInit_ex(context.get(), EVP_aes_256_cbc(), nullptr, reinterpret_cast<const unsigned char*>(key.data()), iv, isEncrypt) != 1 ||
+        EVP_CIPHER_CTX_set_padding(context.get(), 0) != 1 ||
+        EVP_CipherUpdate(context.get(), reinterpret_cast<unsigned char*>(output.data()), &updateSize, reinterpret_cast<const unsigned char*>(input.data()), static_cast<int>(input.size())) != 1 ||
+        EVP_CipherFinal_ex(context.get(), reinterpret_cast<unsigned char*>(output.data()) + updateSize, &finalSize) != 1 ||
+        static_cast<size_t>(updateSize + finalSize) != input.size()) {
+        ERR_clear_error();
+        STHROW("AES-CBC failed");
+    }
+    if (!input.empty()) {
+        memcpy(iv, (isEncrypt ? output : input).data() + input.size() - SAES_BLOCK_SIZE, SAES_BLOCK_SIZE);
+    }
+    return output;
+}
+
+string SAESEncrypt(const string& buffer, const string& ivStr, const string& key)
+{
     // Pad the buffer to land on SAES_BLOCK_SIZE boundary (required).
     string paddedBuffer = buffer;
     if (buffer.size() % SAES_BLOCK_SIZE != 0) {
         paddedBuffer.append(SAES_BLOCK_SIZE - ((int) buffer.size() % SAES_BLOCK_SIZE), (char) 0);
     }
 
-    // Encrypt
     unsigned char iv[SAES_BLOCK_SIZE];
     memcpy(iv, ivStr.c_str(), SAES_BLOCK_SIZE);
-    mbedtls_aes_context ctx;
-    mbedtls_aes_setkey_enc(&ctx, (unsigned char*) key.c_str(), 8 * SAES_KEY_SIZE);
-    string encryptedBuffer;
-    encryptedBuffer.resize(paddedBuffer.size());
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_ENCRYPT, (int) paddedBuffer.size(), iv, (unsigned char*) paddedBuffer.c_str(),
-                          (unsigned char*) encryptedBuffer.c_str());
-
-    return encryptedBuffer;
+    return SAESCryptCBC(paddedBuffer, iv, key, true);
 }
 
 // --------------------------------------------------------------------------
@@ -2245,13 +2259,8 @@ string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, unsign
         return "";
     }
 
-    // Decrypt
-    mbedtls_aes_context ctx;
-    string decryptedBuffer;
+    string decryptedBuffer = SAESCryptCBC(buffer, iv, key, false);
     decryptedBuffer.resize(bufferSize);
-    mbedtls_aes_setkey_dec(&ctx, (unsigned char*) key.c_str(), 8 * SAES_KEY_SIZE);
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, (int) buffer.size(), iv, (unsigned char*) buffer.c_str(),
-                          (unsigned char*) decryptedBuffer.c_str());
     return decryptedBuffer;
 }
 

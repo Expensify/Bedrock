@@ -153,6 +153,11 @@ struct LibStuff : tpunit::TestFixture
         const string decrypted = SAESDecrypt(encrypted, iv, key);
         ASSERT_TRUE(clearText != encrypted);
         ASSERT_EQUAL(clearText, decrypted);
+
+        // A fixed ciphertext, so changing the crypto library can't silently break data that is already stored.
+        const string storedCiphertext = SStrFromHex("712A615D0A6E74AEB63C66A11B11B20EA166014DB80AB38438617B238D9AF757");
+        ASSERT_EQUAL(encrypted, storedCiphertext);
+        ASSERT_EQUAL(SAESDecrypt(storedCiphertext, iv, key), clearText);
     }
 
     void testSHash()
