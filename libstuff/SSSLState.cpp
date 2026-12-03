@@ -1,91 +1,78 @@
 #include "SSSLState.h"
-#include "mbedtls/ssl.h"
-#include <mbedtls/error.h>
-#include <mbedtls/net_sockets.h>
+#include <arpa/inet.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <unistd.h>
 #include <libstuff/libstuff.h>
 #include <libstuff/SFastBuffer.h>
 
-mbedtls_entropy_context SSSLState::_ec;
-mbedtls_ctr_drbg_context SSSLState::_ctr_drbg;
-mbedtls_ssl_config SSSLState::_conf;
-mbedtls_x509_crt SSSLState::_cacert;
+SSL_CTX* SSSLState::_context = nullptr;
+
+string SSSLState::_popErrorString()
+{
+    char errorBuffer[256] = {0};
+    ERR_error_string_n(ERR_get_error(), errorBuffer, sizeof(errorBuffer));
+    ERR_clear_error();
+    return errorBuffer;
+}
 
 void SSSLState::initConfig()
 {
-    mbedtls_entropy_init(&_ec);
-    mbedtls_x509_crt_init(&_cacert);
-    mbedtls_ctr_drbg_init(&_ctr_drbg);
-    mbedtls_ssl_config_init(&_conf);
-
-    char errorBuffer[500] = {0};
-    int lastResult = mbedtls_ctr_drbg_seed(&_ctr_drbg, mbedtls_entropy_func, &_ec, nullptr, 0);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ctr_drbg_seed failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    _context = SSL_CTX_new(TLS_client_method());
+    if (!_context) {
+        STHROW("SSL_CTX_new failed: " + _popErrorString());
     }
+    if (SSL_CTX_set_min_proto_version(_context, TLS1_2_VERSION) != 1) {
+        STHROW("SSL_CTX_set_min_proto_version failed: " + _popErrorString());
+    }
+
+    // SSSLState::send may be retried with a buffer that moved or grew since the attempt that returned "retry".
+    SSL_CTX_set_mode(_context, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
     // Load environment or OS default (based on Ubuntu) CA certificates for peer verification.
     // NOTE: Environment variable should have a trailing slash.
     const char* envCertPath = getenv("CERT_PATH");
     const string certPath = envCertPath ? envCertPath : "/etc/ssl/certs/";
-    lastResult = mbedtls_x509_crt_parse_path(&_cacert, certPath.c_str());
-    bool successfullyLoadedCACerts = false;
-    if (lastResult < 0) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        SWARN("Failed to load CA certificates from " + certPath + " directory. Error: " + to_string(lastResult) + ": " + errorBuffer);
-
-        // If directory loading failed, try the bundle file as fallback
-        lastResult = mbedtls_x509_crt_parse_file(&_cacert, (certPath + "ca-certificates.crt").c_str());
-        if (lastResult < 0) {
-            mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-            SWARN("Bundle file fallback also failed. SSL certificate verification may fail. Error: " + to_string(lastResult) + ": " + errorBuffer);
-        }
-    } else if (lastResult > 0) {
-        SWARN("Loaded CA certificates from " + certPath + " directory, but " + to_string(lastResult) + " certificates failed to parse");
-        successfullyLoadedCACerts = true;
-    } else {
-        successfullyLoadedCACerts = true;
+    const string bundlePath = certPath + "ca-certificates.crt";
+    const bool isBundleLoaded = SSL_CTX_load_verify_file(_context, bundlePath.c_str()) == 1;
+    const bool isDirectoryLoaded = SSL_CTX_load_verify_dir(_context, certPath.c_str()) == 1;
+    ERR_clear_error();
+    if (!isBundleLoaded && !isDirectoryLoaded) {
+        SWARN("Failed to load CA certificates from " + certPath + ". SSL certificate verification may fail.");
     }
-
-    // These calls do not return error codes.
-    mbedtls_ssl_conf_authmode(&_conf, successfullyLoadedCACerts ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_OPTIONAL);
-    mbedtls_ssl_conf_rng(&_conf, mbedtls_ctr_drbg_random, &_ctr_drbg);
-    mbedtls_ssl_conf_ca_chain(&_conf, &_cacert, nullptr);
-
-    lastResult = mbedtls_ssl_config_defaults(&_conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ssl_config_defaults failed with error " + to_string(lastResult) + ": " + errorBuffer);
-    }
+    SSL_CTX_set_verify(_context, isBundleLoaded || isDirectoryLoaded ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
 }
 
 void SSSLState::freeConfig()
 {
-    mbedtls_ssl_config_free(&_conf);
-    mbedtls_ctr_drbg_free(&_ctr_drbg);
-    mbedtls_entropy_free(&_ec);
-    mbedtls_x509_crt_free(&_cacert);
+    SSL_CTX_free(_context);
+    _context = nullptr;
 }
 
 SSSLState::SSSLState(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection)
+    : _ssl(SSL_new(_context)), _socket(socket)
 {
-    mbedtls_ssl_init(&_ssl);
-    mbedtls_net_init(&_netContext);
-    mbedtls_ssl_config_init(&_connectionConfig);
-    mbedtls_x509_crt_init(&_clientCertificate);
-    mbedtls_pk_init(&_clientPrivateKey);
-
     try {
-        _initialize(hostname, socket, connection);
+        if (!_ssl) {
+            STHROW("SSL_new failed: " + _popErrorString());
+        }
+        _initialize(hostname);
+        if (connection) {
+            _initializeMTLS(*connection);
+        }
+        if (SSL_set_fd(_ssl, socket) != 1) {
+            STHROW("SSL_set_fd failed: " + _popErrorString());
+        }
+        SSL_set_connect_state(_ssl);
     } catch (...) {
         // The caller still owns the fd if construction fails.
-        _netContext.fd = -1;
-        _free();
+        SSL_free(_ssl);
         throw;
     }
 }
 
-void SSSLState::_initialize(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection)
+void SSSLState::_initialize(const string& hostname)
 {
     // Hostname here is expected to contain the port. I.e.: expensify.com:443
     // We need to split it into its componenets.
@@ -95,105 +82,86 @@ void SSSLState::_initialize(const string& hostname, int socket, const shared_ptr
         STHROW("Invalid host: " + hostname);
     }
 
-    int lastResult = 0;
-    char errorBuffer[500] = {0};
-    lastResult = mbedtls_ssl_set_hostname(&_ssl, domain.c_str());
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ssl_set_hostname failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    // IP addresses are checked against the certificate's IP entries and never sent as SNI, which only allows DNS names.
+    in6_addr address;
+    const bool isIPAddress = inet_pton(AF_INET, domain.c_str(), &address) == 1 || inet_pton(AF_INET6, domain.c_str(), &address) == 1;
+    if (isIPAddress) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(_ssl), domain.c_str()) != 1) {
+            STHROW("X509_VERIFY_PARAM_set1_ip_asc failed: " + _popErrorString());
+        }
+        return;
     }
-
-    if (connection) {
-        _initializeMTLS(*connection);
+    if (SSL_set_tlsext_host_name(_ssl, domain.c_str()) != 1) {
+        STHROW("SSL_set_tlsext_host_name failed: " + _popErrorString());
     }
-
-    _netContext.fd = socket;
-
-    lastResult = mbedtls_ssl_setup(&_ssl, connection ? &_connectionConfig : &_conf);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ssl_setup failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    if (SSL_set1_host(_ssl, domain.c_str()) != 1) {
+        STHROW("SSL_set1_host failed: " + _popErrorString());
     }
-
-    mbedtls_ssl_set_bio(&_ssl, &_netContext, mbedtls_net_send, mbedtls_net_recv, nullptr);
 }
 
 void SSSLState::_initializeMTLS(const STCPManager::MTLSConnection& connection)
 {
-    char errorBuffer[500] = {0};
-    int lastResult = mbedtls_ssl_config_defaults(&_connectionConfig, MBEDTLS_SSL_IS_CLIENT,
-                                               MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ssl_config_defaults failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    if (connection.allowUntrustedCA) {
+        SSL_set_verify(_ssl, SSL_VERIFY_NONE, nullptr);
+    } else {
+        SSL_set_verify(_ssl, SSL_VERIFY_PEER, nullptr);
     }
 
-    mbedtls_ssl_conf_authmode(&_connectionConfig,
-                              connection.allowUntrustedCA ? MBEDTLS_SSL_VERIFY_NONE : MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_rng(&_connectionConfig, mbedtls_ctr_drbg_random, &_ctr_drbg);
-    mbedtls_ssl_conf_ca_chain(&_connectionConfig, &_cacert, nullptr);
+    // The first certificate is ours, and any that follow are the chain we send with it.
+    const unique_ptr<BIO, void (*)(BIO*)> certificateBuffer(BIO_new_mem_buf(connection.certificate.data(), static_cast<int>(connection.certificate.size())), BIO_free_all);
+    const unique_ptr<X509, void (*)(X509*)> certificate(certificateBuffer ? PEM_read_bio_X509(certificateBuffer.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+    if (!certificate || SSL_use_certificate(_ssl, certificate.get()) != 1) {
+        STHROW("Failed to load the client certificate: " + _popErrorString());
+    }
+    while (true) {
+        X509* chainCertificate = PEM_read_bio_X509(certificateBuffer.get(), nullptr, nullptr, nullptr);
+        if (!chainCertificate) {
+            ERR_clear_error();
+            break;
+        }
 
-    // The PEM parsers require lengths that include the terminating null byte.
-    lastResult = mbedtls_x509_crt_parse(&_clientCertificate,
-                                      reinterpret_cast<const unsigned char*>(connection.certificate.c_str()),
-                                      connection.certificate.size() + 1);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_x509_crt_parse failed with error " + to_string(lastResult) + ": " + errorBuffer);
+        // SSL_add0_chain_cert takes ownership of the certificate when it succeeds.
+        if (SSL_add0_chain_cert(_ssl, chainCertificate) != 1) {
+            X509_free(chainCertificate);
+            STHROW("Failed to load the client certificate chain: " + _popErrorString());
+        }
     }
 
-    lastResult = mbedtls_pk_parse_key(&_clientPrivateKey,
-                                    reinterpret_cast<const unsigned char*>(connection.privateKey.c_str()),
-                                    connection.privateKey.size() + 1, nullptr, 0, mbedtls_ctr_drbg_random, &_ctr_drbg);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_pk_parse_key failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    const unique_ptr<BIO, void (*)(BIO*)> keyBuffer(BIO_new_mem_buf(connection.privateKey.data(), static_cast<int>(connection.privateKey.size())), BIO_free_all);
+    const unique_ptr<EVP_PKEY, void (*)(EVP_PKEY*)> privateKey(keyBuffer ? PEM_read_bio_PrivateKey(keyBuffer.get(), nullptr, nullptr, nullptr) : nullptr, EVP_PKEY_free);
+    if (!privateKey || SSL_use_PrivateKey(_ssl, privateKey.get()) != 1) {
+        STHROW("Failed to load the client private key: " + _popErrorString());
     }
-
-    lastResult = mbedtls_pk_check_pair(&_clientCertificate.pk, &_clientPrivateKey, mbedtls_ctr_drbg_random, &_ctr_drbg);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_pk_check_pair failed with error " + to_string(lastResult) + ": " + errorBuffer);
-    }
-
-    // mbedTLS borrows these contexts, so they must live as long as the SSL state.
-    lastResult = mbedtls_ssl_conf_own_cert(&_connectionConfig, &_clientCertificate, &_clientPrivateKey);
-    if (lastResult) {
-        mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-        STHROW("mbedtls_ssl_conf_own_cert failed with error " + to_string(lastResult) + ": " + errorBuffer);
+    if (SSL_check_private_key(_ssl) != 1) {
+        STHROW("The client private key doesn't match its certificate: " + _popErrorString());
     }
 }
 
 SSSLState::~SSSLState()
 {
-    _free();
-}
-
-void SSSLState::_free()
-{
-    // Note that this closes the socket if one is set, so there is no need (and in fact it is a bug) to close it otherwise.
-    mbedtls_net_free(&_netContext);
-    mbedtls_ssl_free(&_ssl);
-    mbedtls_ssl_config_free(&_connectionConfig);
-    mbedtls_x509_crt_free(&_clientCertificate);
-    mbedtls_pk_free(&_clientPrivateKey);
+    // This object owns the socket once construction succeeds, so closing it here is required, not a double close.
+    SSL_free(_ssl);
+    close(_socket);
 }
 
 bool SSSLState::isHandshakeComplete()
 {
-    return mbedtls_ssl_is_handshake_over(&_ssl);
+    return SSL_is_init_finished(_ssl);
 }
 
 bool SSSLState::continueHandshake()
 {
-    const int result = mbedtls_ssl_handshake(&_ssl);
-    if (result == MBEDTLS_ERR_SSL_WANT_WRITE) {
+    ERR_clear_error();
+    const int result = SSL_do_handshake(_ssl);
+    if (result == 1) {
+        return false;
+    }
+    const int error = SSL_get_error(_ssl, result);
+    if (error == SSL_ERROR_WANT_WRITE) {
         return true;
     }
-    if (result && result != MBEDTLS_ERR_SSL_WANT_READ) {
-        char errorBuffer[100] = {0};
-        mbedtls_strerror(result, errorBuffer, sizeof(errorBuffer));
-        SWARN("SSL handshake error #" << result << " (" << errorBuffer << ")");
+    if (error != SSL_ERROR_WANT_READ) {
+        SWARN("SSL handshake error #" << error << " (" << _popErrorString() << ")");
     }
     return false;
 }
@@ -202,29 +170,32 @@ int SSSLState::send(const char* buffer, int length)
 {
     // Send as much as possible and report what happened
     SASSERT(buffer);
-    const int numSent = mbedtls_ssl_write(&_ssl, (unsigned char*) buffer, length);
+    if (length <= 0) {
+        return 0;
+    }
+    ERR_clear_error();
+    const int numSent = SSL_write(_ssl, buffer, length);
     if (numSent > 0) {
         return numSent;
     }
 
     // Handle the result
-    switch (numSent) {
-        case MBEDTLS_ERR_SSL_WANT_READ:
-        case MBEDTLS_ERR_SSL_WANT_WRITE:
-        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+    const int error = SSL_get_error(_ssl, numSent);
+    switch (error) {
+        case SSL_ERROR_WANT_READ:
+        case SSL_ERROR_WANT_WRITE:
+        case SSL_ERROR_ZERO_RETURN:
             return 0; // retry
 
-        case MBEDTLS_ERR_SSL_CONN_EOF:
+        case SSL_ERROR_SYSCALL:
             // Connection closed by peer. This can occur when trying to send after server has
             // closed (e.g., after sending error response). Normal with proxies.
-            SDEBUG("SSL connection closed during send (EOF)");
+            SDEBUG("SSL connection closed during send");
+            ERR_clear_error();
             return -1;
 
         default:
-            // Error
-            char errStr[100];
-            mbedtls_strerror(numSent, errStr, 100);
-            SINFO("SSL reports send error #" << numSent << " (" << errStr << ")");
+            SINFO("SSL reports send error #" << error << " (" << _popErrorString() << ")");
             return -1;
     }
 }
@@ -233,40 +204,40 @@ int SSSLState::recv(char* buffer, int length)
 {
     // Receive as much as we can and report what happened
     SASSERT(buffer);
-    const int numRecv = mbedtls_ssl_read(&_ssl, (unsigned char*) buffer, length);
+    ERR_clear_error();
+    const int numRecv = SSL_read(_ssl, buffer, length);
     if (numRecv > 0) {
         return numRecv;
     }
 
     // Handle the response
-    switch (numRecv) {
-        case MBEDTLS_ERR_SSL_WANT_READ:
-        case MBEDTLS_ERR_SSL_WANT_WRITE:
+    const int error = SSL_get_error(_ssl, numRecv);
+    switch (error) {
+        case SSL_ERROR_WANT_READ:
+        case SSL_ERROR_WANT_WRITE:
             // retry
             return 0;
 
-        case MBEDTLS_ERR_NET_CONN_RESET:
-            // connection reset by peer
-            SINFO("SSL reports MBEDTLS_ERR_NET_CONN_RESET");
-            return -1;
-
-        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+        case SSL_ERROR_ZERO_RETURN:
             // the connection is about to be closed
-            SINFO("SSL reports MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY");
+            SINFO("SSL reports SSL_ERROR_ZERO_RETURN");
             return -1;
 
-        case MBEDTLS_ERR_SSL_CONN_EOF:
-            // Connection closed by peer (TCP FIN received). This is normal when server closes
-            // after sending response, especially through proxies where the proxy may tear down
-            // the CONNECT tunnel when target server closes. Don't log as error.
-            SDEBUG("SSL connection closed (EOF)");
+        case SSL_ERROR_SYSCALL:
+            // Connection reset by peer
+            SINFO("SSL connection reset (" << strerror(errno) << ")");
+            ERR_clear_error();
             return -1;
 
         default:
-            // Error
-            char errStr[100];
-            mbedtls_strerror(numRecv, errStr, 100);
-            SINFO("SSL reports recv error #" << numRecv << " (" << errStr << ")");
+            // A close without a TLS close_notify is normal when the server closes after sending its response, especially
+            // through proxies that tear down the CONNECT tunnel when the target server closes. Don't log as error.
+            if (error == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                SDEBUG("SSL connection closed (EOF)");
+                ERR_clear_error();
+                return -1;
+            }
+            SINFO("SSL reports recv error #" << error << " (" << _popErrorString() << ")");
             return -1;
     }
 }

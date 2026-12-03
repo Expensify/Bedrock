@@ -1,11 +1,6 @@
 #pragma once
 
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/pk.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/net_sockets.h>
-#include <mbedtls/x509_crt.h>
+#include <openssl/ssl.h>
 #include <libstuff/STCPManager.h>
 #include <memory>
 #include <string>
@@ -34,19 +29,14 @@ public:
     bool continueHandshake();
 
 private:
-    mbedtls_ssl_context _ssl;
-    mbedtls_net_context _netContext;
-
-    void _initialize(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection);
+    void _initialize(const string& hostname);
     void _initializeMTLS(const STCPManager::MTLSConnection& connection);
-    void _free();
 
-    mbedtls_ssl_config _connectionConfig;
-    mbedtls_x509_crt _clientCertificate;
-    mbedtls_pk_context _clientPrivateKey;
+    // Returns the oldest error on this thread's OpenSSL error queue as text, and clears the queue.
+    static string _popErrorString();
 
-    static mbedtls_entropy_context _ec;
-    static mbedtls_ctr_drbg_context _ctr_drbg;
-    static mbedtls_ssl_config _conf;
-    static mbedtls_x509_crt _cacert;
+    SSL* _ssl;
+    int _socket;
+
+    static SSL_CTX* _context;
 };
