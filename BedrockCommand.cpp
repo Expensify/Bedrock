@@ -433,6 +433,11 @@ void BedrockCommand::postPoll(fd_map& fdm, uint64_t nextActivity, uint64_t maxWa
     }
 }
 
+void BedrockCommand::setTimeout(chrono::milliseconds timeoutDuration)
+{
+    setTimeout(static_cast<uint64_t>(timeoutDuration.count()));
+}
+
 void BedrockCommand::setTimeout(uint64_t timeoutDurationMS)
 {
     // Because _timeout is in microseconds.

@@ -66,6 +66,11 @@ void SStandaloneHTTPSManager::prePoll(fd_map& fdm, SStandaloneHTTPSManager::Tran
     STCPManager::prePoll(fdm, *transaction.s);
 }
 
+void SStandaloneHTTPSManager::postPoll(fd_map& fdm, SStandaloneHTTPSManager::Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout)
+{
+    postPoll(fdm, transaction, nextActivity, static_cast<uint64_t>(timeout.count()));
+}
+
 void SStandaloneHTTPSManager::postPoll(fd_map& fdm, SStandaloneHTTPSManager::Transaction& transaction, uint64_t& nextActivity, uint64_t timeoutMS)
 {
     // A request that failed before reaching its target is waiting for a new connection. This is handled here rather
