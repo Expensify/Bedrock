@@ -2195,6 +2195,11 @@ string SGetPeerName(int s)
 static string SAESCryptCBC(const string& input, unsigned char* iv, const string& key, bool isEncrypt)
 {
     SASSERT(key.size() == SAES_KEY_SIZE);
+
+    // EVP_CipherUpdate takes the input length as an int.
+    if (input.size() > static_cast<size_t>(INT_MAX)) {
+        STHROW("Buffer too large to AES encrypt or decrypt");
+    }
     const unique_ptr<EVP_CIPHER_CTX, void (*)(EVP_CIPHER_CTX*)> context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
     string output(input.size(), '\0');
     int updateSize = 0;
