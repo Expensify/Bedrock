@@ -78,10 +78,8 @@ SSSLState::SSSLState(const string& hostname, int socket, const shared_ptr<const 
     try {
         _initialize(hostname, socket, connection);
     } catch (...) {
-        // The caller still owns a supplied fd if construction fails.
-        if (socket != -1) {
-            net_ctx.fd = -1;
-        }
+        // The caller still owns the fd if construction fails.
+        net_ctx.fd = -1;
         _free();
         throw;
     }
@@ -109,25 +107,7 @@ void SSSLState::_initialize(const string& hostname, int socket, const shared_ptr
         _initializeMTLS(*connection);
     }
 
-    // If no socket was supplied, create our own.
-    // Note that this provides no option to pass configuration to the socket. Particularly, we can't set it as
-    // non-blocking, meaning that if connections are slow, we block until they complete (or fail), which can
-    // hold database transactions open that should close.
-    if (socket == -1) {
-        lastResult = mbedtls_net_connect(&net_ctx, domain.c_str(), to_string(port).c_str(), MBEDTLS_NET_PROTO_TCP);
-        if (lastResult) {
-            mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-            STHROW("mbedtls_net_connect failed with error (" + domain + ":" + to_string(port) + "): " + to_string(lastResult) + ": " + errorBuffer);
-        }
-        lastResult = mbedtls_net_set_nonblock(&net_ctx);
-        if (lastResult) {
-            mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
-            STHROW("mbedtls_net_set_nonblock failed with error " + to_string(lastResult) + ": " + errorBuffer);
-        }
-    } else {
-        // Otherwise, just borrow the existing socket.
-        net_ctx.fd = socket;
-    }
+    net_ctx.fd = socket;
 
     lastResult = mbedtls_ssl_setup(&ssl, connection ? &_connectionConfig : &_conf);
     if (lastResult) {
