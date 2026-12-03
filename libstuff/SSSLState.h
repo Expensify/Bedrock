@@ -27,10 +27,15 @@ public:
     int recv(char* buffer, int length);
     bool recvAppend(SFastBuffer& recvBuffer);
 
-    mbedtls_ssl_context ssl;
-    mbedtls_net_context net_ctx;
+    bool isHandshakeComplete();
+
+    // Advances the handshake. Returns true when it is waiting for the socket to become writable.
+    bool continueHandshake();
 
 private:
+    mbedtls_ssl_context _ssl;
+    mbedtls_net_context _netContext;
+
     void _initialize(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection);
     void _initializeMTLS(const STCPManager::MTLSConnection& connection);
     void _free();

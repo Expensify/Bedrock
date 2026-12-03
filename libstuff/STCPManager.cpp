@@ -5,8 +5,6 @@
 #include <libstuff/libstuff.h>
 #include <libstuff/SSSLState.h>
 
-#include <mbedtls/error.h>
-
 atomic<uint64_t> STCPManager::Socket::socketCount(1);
 
 void STCPManager::prePoll(fd_map& fdm, Socket& socket)
@@ -43,23 +41,13 @@ void STCPManager::prePoll(fd_map& fdm, Socket& socket)
         } else {
             // Have we completed the handshake?
             SASSERT(socket.ssl);
-            SSSLState* sslState = socket.ssl;
-            if (mbedtls_ssl_is_handshake_over(&sslState->ssl)) {
+            if (socket.ssl->isHandshakeComplete()) {
                 // Handshake done -- send if we have anything buffered
                 if (!socket.sendBufferEmpty()) {
                     SFDset(fdm, socket.s, SWRITEEVTS);
                 }
-            } else {
-                int ret = mbedtls_ssl_handshake(&sslState->ssl);
-                if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                    SFDset(fdm, socket.s, SWRITEEVTS);
-                } else if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
-                    // This is expected, but is already set.
-                } else if (ret) {
-                    char errorBuffer[100] = {0};
-                    mbedtls_strerror(ret, errorBuffer, sizeof(errorBuffer));
-                    SWARN("SSL handshake error #" << ret << " (" << errorBuffer << ")");
-                }
+            } else if (socket.ssl->continueHandshake()) {
+                SFDset(fdm, socket.s, SWRITEEVTS);
             }
         }
     }

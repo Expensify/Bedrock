@@ -69,8 +69,8 @@ void SSSLState::freeConfig()
 
 SSSLState::SSSLState(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection)
 {
-    mbedtls_ssl_init(&ssl);
-    mbedtls_net_init(&net_ctx);
+    mbedtls_ssl_init(&_ssl);
+    mbedtls_net_init(&_netContext);
     mbedtls_ssl_config_init(&_connectionConfig);
     mbedtls_x509_crt_init(&_clientCertificate);
     mbedtls_pk_init(&_clientPrivateKey);
@@ -79,7 +79,7 @@ SSSLState::SSSLState(const string& hostname, int socket, const shared_ptr<const 
         _initialize(hostname, socket, connection);
     } catch (...) {
         // The caller still owns the fd if construction fails.
-        net_ctx.fd = -1;
+        _netContext.fd = -1;
         _free();
         throw;
     }
@@ -97,7 +97,7 @@ void SSSLState::_initialize(const string& hostname, int socket, const shared_ptr
 
     int lastResult = 0;
     char errorBuffer[500] = {0};
-    lastResult = mbedtls_ssl_set_hostname(&ssl, domain.c_str());
+    lastResult = mbedtls_ssl_set_hostname(&_ssl, domain.c_str());
     if (lastResult) {
         mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
         STHROW("mbedtls_ssl_set_hostname failed with error " + to_string(lastResult) + ": " + errorBuffer);
@@ -107,15 +107,15 @@ void SSSLState::_initialize(const string& hostname, int socket, const shared_ptr
         _initializeMTLS(*connection);
     }
 
-    net_ctx.fd = socket;
+    _netContext.fd = socket;
 
-    lastResult = mbedtls_ssl_setup(&ssl, connection ? &_connectionConfig : &_conf);
+    lastResult = mbedtls_ssl_setup(&_ssl, connection ? &_connectionConfig : &_conf);
     if (lastResult) {
         mbedtls_strerror(lastResult, errorBuffer, sizeof(errorBuffer));
         STHROW("mbedtls_ssl_setup failed with error " + to_string(lastResult) + ": " + errorBuffer);
     }
 
-    mbedtls_ssl_set_bio(&ssl, &net_ctx, mbedtls_net_send, mbedtls_net_recv, nullptr);
+    mbedtls_ssl_set_bio(&_ssl, &_netContext, mbedtls_net_send, mbedtls_net_recv, nullptr);
 }
 
 void SSSLState::_initializeMTLS(const STCPManager::MTLSConnection& connection)
@@ -172,18 +172,37 @@ SSSLState::~SSSLState()
 void SSSLState::_free()
 {
     // Note that this closes the socket if one is set, so there is no need (and in fact it is a bug) to close it otherwise.
-    mbedtls_net_free(&net_ctx);
-    mbedtls_ssl_free(&ssl);
+    mbedtls_net_free(&_netContext);
+    mbedtls_ssl_free(&_ssl);
     mbedtls_ssl_config_free(&_connectionConfig);
     mbedtls_x509_crt_free(&_clientCertificate);
     mbedtls_pk_free(&_clientPrivateKey);
+}
+
+bool SSSLState::isHandshakeComplete()
+{
+    return mbedtls_ssl_is_handshake_over(&_ssl);
+}
+
+bool SSSLState::continueHandshake()
+{
+    const int result = mbedtls_ssl_handshake(&_ssl);
+    if (result == MBEDTLS_ERR_SSL_WANT_WRITE) {
+        return true;
+    }
+    if (result && result != MBEDTLS_ERR_SSL_WANT_READ) {
+        char errorBuffer[100] = {0};
+        mbedtls_strerror(result, errorBuffer, sizeof(errorBuffer));
+        SWARN("SSL handshake error #" << result << " (" << errorBuffer << ")");
+    }
+    return false;
 }
 
 int SSSLState::send(const char* buffer, int length)
 {
     // Send as much as possible and report what happened
     SASSERT(buffer);
-    const int numSent = mbedtls_ssl_write(&ssl, (unsigned char*) buffer, length);
+    const int numSent = mbedtls_ssl_write(&_ssl, (unsigned char*) buffer, length);
     if (numSent > 0) {
         return numSent;
     }
@@ -214,7 +233,7 @@ int SSSLState::recv(char* buffer, int length)
 {
     // Receive as much as we can and report what happened
     SASSERT(buffer);
-    const int numRecv = mbedtls_ssl_read(&ssl, (unsigned char*) buffer, length);
+    const int numRecv = mbedtls_ssl_read(&_ssl, (unsigned char*) buffer, length);
     if (numRecv > 0) {
         return numRecv;
     }
