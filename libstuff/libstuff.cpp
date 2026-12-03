@@ -2465,46 +2465,15 @@ string SHashSHA256(string_view buffer)
 
 // --------------------------------------------------------------------------
 
-static constexpr char BASE64_ALPHABET[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static int SGetBase64DigitValue(unsigned char digit)
-{
-    if (digit >= 'A' && digit <= 'Z') {
-        return digit - 'A';
-    }
-    if (digit >= 'a' && digit <= 'z') {
-        return digit - 'a' + 26;
-    }
-    if (digit >= '0' && digit <= '9') {
-        return digit - '0' + 52;
-    }
-    if (digit == '+') {
-        return 62;
-    }
-    if (digit == '/') {
-        return 63;
-    }
-    return -1;
-}
-
 string SEncodeBase64(const unsigned char* buffer, size_t size)
 {
-    string out;
-    out.reserve((size + 2) / 3 * 4);
-    for (size_t i = 0; i < size; i += 3) {
-        const size_t remaining = size - i;
-        uint32_t group = static_cast<uint32_t>(buffer[i]) << 16;
-        if (remaining > 1) {
-            group |= static_cast<uint32_t>(buffer[i + 1]) << 8;
-        }
-        if (remaining > 2) {
-            group |= buffer[i + 2];
-        }
-        out += BASE64_ALPHABET[(group >> 18) & 0x3F];
-        out += BASE64_ALPHABET[(group >> 12) & 0x3F];
-        out += remaining > 1 ? BASE64_ALPHABET[(group >> 6) & 0x3F] : '=';
-        out += remaining > 2 ? BASE64_ALPHABET[group & 0x3F] : '=';
+    // EVP_EncodeBlock takes and returns an int.
+    if (size > static_cast<size_t>(INT_MAX) / 4 * 3) {
+        STHROW("Buffer too large to base64 encode");
     }
+    string out((size + 2) / 3 * 4, '\0');
+    const int encodedSize = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), buffer, static_cast<int>(size));
+    out.resize(encodedSize);
     return out;
 }
 
@@ -2514,46 +2483,62 @@ string SEncodeBase64(string_view bufferString)
 }
 
 // --------------------------------------------------------------------------
-// Returns the number of bytes the base64 input decodes to, or 0 when it isn't valid base64.
-static size_t SGetBase64DecodedSize(string_view buffer)
+// Decodes base64 with OpenSSL, appending to output when it isn't null. Returns the decoded size, or -1 if the input is invalid.
+// The input goes through in chunks, so validating without an output needs no buffer the size of the input.
+static ssize_t SDecodeBase64Chunked(string_view buffer, string* output)
 {
-    size_t digitCount = 0;
-    size_t paddingCount = 0;
-    for (size_t i = 0; i < buffer.size(); i++) {
-        bool hasSpaces = false;
-        while (i < buffer.size() && buffer[i] == ' ') {
-            i++;
-            hasSpaces = true;
-        }
+    // OpenSSL treats '-' as the end of the data, as in PEM, and would silently drop everything after it.
+    if (buffer.find('-') != string_view::npos) {
+        return -1;
+    }
 
-        // Spaces are allowed at the end of the input and of each line, but not inside a line.
-        if (i == buffer.size()) {
-            break;
-        }
-        if (buffer[i] == '\n' || (buffer[i] == '\r' && i + 1 < buffer.size() && buffer[i + 1] == '\n')) {
+    const unique_ptr<EVP_ENCODE_CTX, void (*)(EVP_ENCODE_CTX*)> context(EVP_ENCODE_CTX_new(), EVP_ENCODE_CTX_free);
+    if (!context) {
+        STHROW("EVP_ENCODE_CTX_new failed");
+    }
+    EVP_DecodeInit(context.get());
+
+    // Each chunk decodes to at most 3/4 of its size, plus up to one line the decoder held back from the previous chunk.
+    constexpr size_t CHUNK_SIZE = 4096;
+    unsigned char decodedChunk[CHUNK_SIZE];
+    ssize_t decodedSize = 0;
+    bool isEndReached = false;
+    for (size_t offset = 0; offset < buffer.size(); offset += CHUNK_SIZE) {
+        const string_view chunk = buffer.substr(offset, CHUNK_SIZE);
+
+        // After the padding, only trailing whitespace may follow.
+        if (isEndReached) {
+            if (chunk.find_first_not_of(" \t\r\n") != string_view::npos) {
+                return -1;
+            }
             continue;
         }
-        if (hasSpaces) {
-            return 0;
+        int chunkSize = 0;
+        const int result = EVP_DecodeUpdate(context.get(), decodedChunk, &chunkSize, reinterpret_cast<const unsigned char*>(chunk.data()), static_cast<int>(chunk.size()));
+        if (result < 0) {
+            ERR_clear_error();
+            return -1;
         }
-        if (buffer[i] == '=') {
-            if (++paddingCount > 2) {
-                return 0;
-            }
-        } else if (paddingCount || SGetBase64DigitValue(buffer[i]) < 0) {
-            return 0;
+        isEndReached = result == 0;
+        decodedSize += chunkSize;
+        if (output) {
+            output->append(reinterpret_cast<const char*>(decodedChunk), chunkSize);
         }
-        digitCount++;
     }
-    if ((digitCount - paddingCount) % 4 == 1 || digitCount % 4) {
-        return 0;
+    int finalSize = 0;
+    if (EVP_DecodeFinal(context.get(), decodedChunk, &finalSize) != 1) {
+        ERR_clear_error();
+        return -1;
     }
-    return digitCount / 4 * 3 - paddingCount;
+    if (output) {
+        output->append(reinterpret_cast<const char*>(decodedChunk), finalSize);
+    }
+    return decodedSize + finalSize;
 }
 
 bool SVerifyBase64(string_view buffer)
 {
-    return SGetBase64DecodedSize(buffer) > 0;
+    return SDecodeBase64Chunked(buffer, nullptr) > 0;
 }
 
 string SDecodeBase64(const unsigned char* buffer, size_t size)
@@ -2563,30 +2548,11 @@ string SDecodeBase64(const unsigned char* buffer, size_t size)
 
 string SDecodeBase64(string_view bufferString)
 {
-    const size_t decodedSize = SGetBase64DecodedSize(bufferString);
     string out;
-    if (!decodedSize) {
-        return out;
+    out.reserve(bufferString.size() / 4 * 3);
+    if (SDecodeBase64Chunked(bufferString, &out) < 0) {
+        return "";
     }
-    out.reserve(decodedSize + 2);
-    uint32_t group = 0;
-    int digitsInGroup = 0;
-    for (const char digit : bufferString) {
-        if (digit == ' ' || digit == '\r' || digit == '\n') {
-            continue;
-        }
-        group = (group << 6) | (digit == '=' ? 0 : SGetBase64DigitValue(digit));
-        if (++digitsInGroup == 4) {
-            out += static_cast<char>(group >> 16);
-            out += static_cast<char>(group >> 8);
-            out += static_cast<char>(group);
-            group = 0;
-            digitsInGroup = 0;
-        }
-    }
-
-    // The padding digits decode to bytes that aren't part of the data.
-    out.resize(decodedSize);
     return out;
 }
 
