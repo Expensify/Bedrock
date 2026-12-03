@@ -30,6 +30,7 @@ struct LibStuff : tpunit::TestFixture
 {
     LibStuff() : tpunit::TestFixture(true, "LibStuff",
                                      TEST(LibStuff::testEncryptDecrpyt),
+                                     TEST(LibStuff::testSHash),
                                      TEST(LibStuff::testSHMACSHA1),
                                      TEST(LibStuff::testSHMACSHA256),
                                      TEST(LibStuff::testJSONDecode),
@@ -151,6 +152,14 @@ struct LibStuff : tpunit::TestFixture
         const string decrypted = SAESDecrypt(encrypted, iv, key);
         ASSERT_TRUE(clearText != encrypted);
         ASSERT_EQUAL(clearText, decrypted);
+    }
+
+    void testSHash()
+    {
+        ASSERT_EQUAL(SToHex(SHashSHA1("")), "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709");
+        ASSERT_EQUAL(SToHex(SHashSHA1("abc")), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+        ASSERT_EQUAL(SToHex(SHashSHA256("")), "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
+        ASSERT_EQUAL(SToHex(SHashSHA256("abc")), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
     }
 
     void testSHMACSHA1()

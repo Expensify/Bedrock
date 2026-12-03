@@ -23,8 +23,8 @@
 
 #include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
 #include <libstuff/JSON/Value.h>
 #include <libstuff/SQResult.h>
@@ -2439,17 +2439,19 @@ uint64_t SFileSize(const string& path)
 
 string SHashSHA1(string_view buffer)
 {
-    string result;
-    result.resize(20);
-    mbedtls_sha1((unsigned char*) (buffer.empty() ? "" : buffer.data()), buffer.size(), (unsigned char*) &result[0]);
+    string result(SHA_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha1(), nullptr) != 1) {
+        STHROW("SHA-1 hashing failed");
+    }
     return result;
 }
 
 string SHashSHA256(string_view buffer)
 {
-    string result;
-    result.resize(32);
-    mbedtls_sha256((unsigned char*) (buffer.empty() ? "" : buffer.data()), buffer.size(), (unsigned char*) &result[0], 0);
+    string result(SHA256_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha256(), nullptr) != 1) {
+        STHROW("SHA-256 hashing failed");
+    }
     return result;
 }
 

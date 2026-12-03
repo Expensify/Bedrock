@@ -63,7 +63,7 @@ jobs:
       if: runner.debug == '1'
       run: exit 1
     - name: Install dependencies
-      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Build Bedrock
       run: "./ci_build.sh"
     - name: Upload binaries
@@ -98,7 +98,7 @@ jobs:
         repository: Expensify/Bedrock
         path: .
     - name: Install dependencies
-      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Download binaries
       uses: ./.github/actions/composite/download-binaries
     - name: Setup tmate session
@@ -142,7 +142,7 @@ jobs:
         repository: Expensify/Bedrock
         path: .
     - name: Install dependencies
-      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Download binaries
       uses: ./.github/actions/composite/download-binaries
     - name: Setup tmate session
