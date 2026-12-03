@@ -11,10 +11,19 @@ SSL_CTX* SSSLState::_context = nullptr;
 
 string SSSLState::_popErrorString()
 {
-    char errorBuffer[256] = {0};
-    ERR_error_string_n(ERR_get_error(), errorBuffer, sizeof(errorBuffer));
+    const unsigned long error = ERR_get_error();
     ERR_clear_error();
+    if (!error) {
+        return "";
+    }
+    char errorBuffer[256] = {0};
+    ERR_error_string_n(error, errorBuffer, sizeof(errorBuffer));
     return errorBuffer;
+}
+
+int SSSLState::_refusePassword(char*, int, int, void*)
+{
+    return 0;
 }
 
 void SSSLState::initConfig()
@@ -30,18 +39,20 @@ void SSSLState::initConfig()
     // SSSLState::send may be retried with a buffer that moved or grew since the attempt that returned "retry".
     SSL_CTX_set_mode(_context, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
+    // Some partner servers still don't support secure renegotiation (RFC 5746). We never renegotiate, so allow them.
+    SSL_CTX_set_options(_context, SSL_OP_LEGACY_SERVER_CONNECT);
+
     // Load environment or OS default (based on Ubuntu) CA certificates for peer verification.
     // NOTE: Environment variable should have a trailing slash.
     const char* envCertPath = getenv("CERT_PATH");
     const string certPath = envCertPath ? envCertPath : "/etc/ssl/certs/";
     const string bundlePath = certPath + "ca-certificates.crt";
-    const bool isBundleLoaded = SSL_CTX_load_verify_file(_context, bundlePath.c_str()) == 1;
-    const bool isDirectoryLoaded = SSL_CTX_load_verify_dir(_context, certPath.c_str()) == 1;
-    ERR_clear_error();
-    if (!isBundleLoaded && !isDirectoryLoaded) {
-        SWARN("Failed to load CA certificates from " + certPath + ". SSL certificate verification may fail.");
+    if (SSL_CTX_load_verify_file(_context, bundlePath.c_str()) != 1) {
+        SWARN("Failed to load CA certificates from " + bundlePath + ". SSL certificate verification may fail.");
     }
-    SSL_CTX_set_verify(_context, isBundleLoaded || isDirectoryLoaded ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
+    SSL_CTX_load_verify_dir(_context, certPath.c_str());
+    ERR_clear_error();
+    SSL_CTX_set_verify(_context, SSL_VERIFY_PEER, nullptr);
 }
 
 void SSSLState::freeConfig()
@@ -97,6 +108,7 @@ void SSSLState::_initialize(const string& hostname)
     if (SSL_set1_host(_ssl, domain.c_str()) != 1) {
         STHROW("SSL_set1_host failed: " + _popErrorString());
     }
+    SSL_set_hostflags(_ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
 }
 
 void SSSLState::_initializeMTLS(const STCPManager::MTLSConnection& connection)
@@ -109,13 +121,16 @@ void SSSLState::_initializeMTLS(const STCPManager::MTLSConnection& connection)
 
     // The first certificate is ours, and any that follow are the chain we send with it.
     const unique_ptr<BIO, void (*)(BIO*)> certificateBuffer(BIO_new_mem_buf(connection.certificate.data(), static_cast<int>(connection.certificate.size())), BIO_free_all);
-    const unique_ptr<X509, void (*)(X509*)> certificate(certificateBuffer ? PEM_read_bio_X509(certificateBuffer.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
+    const unique_ptr<X509, void (*)(X509*)> certificate(certificateBuffer ? PEM_read_bio_X509(certificateBuffer.get(), nullptr, _refusePassword, nullptr) : nullptr, X509_free);
     if (!certificate || SSL_use_certificate(_ssl, certificate.get()) != 1) {
         STHROW("Failed to load the client certificate: " + _popErrorString());
     }
     while (true) {
-        X509* chainCertificate = PEM_read_bio_X509(certificateBuffer.get(), nullptr, nullptr, nullptr);
+        X509* chainCertificate = PEM_read_bio_X509(certificateBuffer.get(), nullptr, _refusePassword, nullptr);
         if (!chainCertificate) {
+            if (ERR_GET_REASON(ERR_peek_last_error()) != PEM_R_NO_START_LINE) {
+                STHROW("Failed to load the client certificate chain: " + _popErrorString());
+            }
             ERR_clear_error();
             break;
         }
@@ -128,7 +143,7 @@ void SSSLState::_initializeMTLS(const STCPManager::MTLSConnection& connection)
     }
 
     const unique_ptr<BIO, void (*)(BIO*)> keyBuffer(BIO_new_mem_buf(connection.privateKey.data(), static_cast<int>(connection.privateKey.size())), BIO_free_all);
-    const unique_ptr<EVP_PKEY, void (*)(EVP_PKEY*)> privateKey(keyBuffer ? PEM_read_bio_PrivateKey(keyBuffer.get(), nullptr, nullptr, nullptr) : nullptr, EVP_PKEY_free);
+    const unique_ptr<EVP_PKEY, void (*)(EVP_PKEY*)> privateKey(keyBuffer ? PEM_read_bio_PrivateKey(keyBuffer.get(), nullptr, _refusePassword, nullptr) : nullptr, EVP_PKEY_free);
     if (!privateKey || SSL_use_PrivateKey(_ssl, privateKey.get()) != 1) {
         STHROW("Failed to load the client private key: " + _popErrorString());
     }
@@ -161,7 +176,9 @@ bool SSSLState::continueHandshake()
         return true;
     }
     if (error != SSL_ERROR_WANT_READ) {
-        SWARN("SSL handshake error #" << error << " (" << _popErrorString() << ")");
+        const long verifyResult = SSL_get_verify_result(_ssl);
+        SWARN("SSL handshake error #" << error << " (" << _popErrorString() << ")"
+              << (verifyResult == X509_V_OK ? "" : " certificate: " + string(X509_verify_cert_error_string(verifyResult))));
     }
     return false;
 }
@@ -184,9 +201,9 @@ int SSSLState::send(const char* buffer, int length)
     switch (error) {
         case SSL_ERROR_WANT_READ:
         case SSL_ERROR_WANT_WRITE:
-        case SSL_ERROR_ZERO_RETURN:
             return 0; // retry
 
+        case SSL_ERROR_ZERO_RETURN:
         case SSL_ERROR_SYSCALL:
             // Connection closed by peer. This can occur when trying to send after server has
             // closed (e.g., after sending error response). Normal with proxies.

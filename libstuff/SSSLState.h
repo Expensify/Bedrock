@@ -13,6 +13,8 @@ public:
     // socket must be a valid, connected fd created elsewhere. This object closes it once construction succeeds.
     SSSLState(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection = nullptr);
     ~SSSLState();
+    SSSLState(const SSSLState&) = delete;
+    SSSLState& operator=(const SSSLState&) = delete;
 
     static void initConfig();
     static void freeConfig();
@@ -34,6 +36,9 @@ private:
 
     // Returns the oldest error on this thread's OpenSSL error queue as text, and clears the queue.
     static string _popErrorString();
+
+    // A PEM password callback that refuses, so an encrypted key fails instead of prompting on the terminal.
+    static int _refusePassword(char* buffer, int size, int isWriting, void* userData);
 
     SSL* _ssl;
     int _socket;
