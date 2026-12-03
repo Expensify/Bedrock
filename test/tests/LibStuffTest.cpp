@@ -181,12 +181,18 @@ struct LibStuff : tpunit::TestFixture
         }();
         ASSERT_EQUAL(SDecodeBase64(SEncodeBase64(allBytes)), allBytes);
 
-        // Line breaks anywhere and spaces at the end of a line are allowed.
+        // Whitespace anywhere is ignored.
         ASSERT_EQUAL(SDecodeBase64("Zm9v\nYmFy"), "foobar");
-        ASSERT_EQUAL(SDecodeBase64("Zm9v  \r\nYmFy  "), "foobar");
+        ASSERT_EQUAL(SDecodeBase64("  Zm 9v\t\r\nYmFy  "), "foobar");
         ASSERT_TRUE(SVerifyBase64("Zm9v\r\nYmFy"));
 
-        for (const string& invalid : {"\n", "Zg", "Z===", "Zg=A", "Zm 9v", "Zm9!", "Zm9v\r", "\xC3\xA9Zg="}) {
+        // Data after the padding is rejected, including when it starts in a later chunk.
+        const string paddedChunk = SEncodeBase64(string(3070, 'x'));
+        ASSERT_EQUAL(paddedChunk.size(), 4096);
+        ASSERT_TRUE(SVerifyBase64(paddedChunk + "\n"));
+        ASSERT_FALSE(SVerifyBase64(paddedChunk + "Zm9v"));
+
+        for (const string& invalid : {"\n", "Zg", "Z===", "Zg=A", "Zg==Zm9v", "Zm9!", "Zm9v-YmFy", "\xC3\xA9Zg="}) {
             ASSERT_FALSE(SVerifyBase64(invalid));
             ASSERT_EQUAL(SDecodeBase64(invalid), "");
         }
