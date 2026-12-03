@@ -15,6 +15,7 @@ class SFastBuffer;
 
 class SSSLState {
 public:
+    // socket must be a valid, connected fd created elsewhere. This object closes it once construction succeeds.
     SSSLState(const string& hostname, int socket, const shared_ptr<const STCPManager::MTLSConnection>& connection = nullptr);
     ~SSSLState();
 
