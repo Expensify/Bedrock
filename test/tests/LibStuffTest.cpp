@@ -170,7 +170,7 @@ struct LibStuff : tpunit::TestFixture
         for (const auto& [decoded, encoded] : vectors) {
             ASSERT_EQUAL(SEncodeBase64(decoded), encoded);
             ASSERT_EQUAL(SDecodeBase64(encoded), decoded);
-            ASSERT_EQUAL(SGetBase64DecodedSize(encoded), decoded.size());
+            ASSERT_EQUAL(SVerifyBase64(encoded), !decoded.empty());
         }
         const string allBytes = [] {
             string bytes;
@@ -184,10 +184,10 @@ struct LibStuff : tpunit::TestFixture
         // Line breaks anywhere and spaces at the end of a line are allowed.
         ASSERT_EQUAL(SDecodeBase64("Zm9v\nYmFy"), "foobar");
         ASSERT_EQUAL(SDecodeBase64("Zm9v  \r\nYmFy  "), "foobar");
-        ASSERT_EQUAL(SGetBase64DecodedSize("Zm9v\r\nYmFy"), 6);
+        ASSERT_TRUE(SVerifyBase64("Zm9v\r\nYmFy"));
 
         for (const string& invalid : {"\n", "Zg", "Z===", "Zg=A", "Zm 9v", "Zm9!", "Zm9v\r", "\xC3\xA9Zg="}) {
-            ASSERT_EQUAL(SGetBase64DecodedSize(invalid), 0);
+            ASSERT_FALSE(SVerifyBase64(invalid));
             ASSERT_EQUAL(SDecodeBase64(invalid), "");
         }
     }
