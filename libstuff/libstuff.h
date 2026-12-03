@@ -754,6 +754,9 @@ string SEncodeBase64(string_view buffer);
 string SDecodeBase64(const unsigned char* buffer, const size_t size);
 string SDecodeBase64(string_view buffer);
 
+// Returns the number of bytes the base64 input decodes to, or 0 when it isn't valid base64. Allocates nothing.
+size_t SGetBase64DecodedSize(string_view buffer);
+
 // HMAC (for use with Amazon S3)
 string SHMACSHA1(string_view key, string_view buffer);
 string SHMACSHA256(string_view key, string_view buffer);

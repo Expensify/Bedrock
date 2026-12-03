@@ -31,6 +31,7 @@ struct LibStuff : tpunit::TestFixture
     LibStuff() : tpunit::TestFixture(true, "LibStuff",
                                      TEST(LibStuff::testEncryptDecrpyt),
                                      TEST(LibStuff::testSHash),
+                                     TEST(LibStuff::testBase64),
                                      TEST(LibStuff::testSHMACSHA1),
                                      TEST(LibStuff::testSHMACSHA256),
                                      TEST(LibStuff::testJSONDecode),
@@ -160,6 +161,35 @@ struct LibStuff : tpunit::TestFixture
         ASSERT_EQUAL(SToHex(SHashSHA1("abc")), "A9993E364706816ABA3E25717850C26C9CD0D89D");
         ASSERT_EQUAL(SToHex(SHashSHA256("")), "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
         ASSERT_EQUAL(SToHex(SHashSHA256("abc")), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
+    }
+
+    void testBase64()
+    {
+        // Test vectors from RFC 4648.
+        const vector<pair<string, string>> vectors = {{"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"}, {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"}};
+        for (const auto& [decoded, encoded] : vectors) {
+            ASSERT_EQUAL(SEncodeBase64(decoded), encoded);
+            ASSERT_EQUAL(SDecodeBase64(encoded), decoded);
+            ASSERT_EQUAL(SGetBase64DecodedSize(encoded), decoded.size());
+        }
+        const string allBytes = [] {
+            string bytes;
+            for (int byte = 0; byte < 256; byte++) {
+                bytes += static_cast<char>(byte);
+            }
+            return bytes;
+        }();
+        ASSERT_EQUAL(SDecodeBase64(SEncodeBase64(allBytes)), allBytes);
+
+        // Line breaks anywhere and spaces at the end of a line are allowed.
+        ASSERT_EQUAL(SDecodeBase64("Zm9v\nYmFy"), "foobar");
+        ASSERT_EQUAL(SDecodeBase64("Zm9v  \r\nYmFy  "), "foobar");
+        ASSERT_EQUAL(SGetBase64DecodedSize("Zm9v\r\nYmFy"), 6);
+
+        for (const string& invalid : {"\n", "Zg", "Z===", "Zg=A", "Zm 9v", "Zm9!", "Zm9v\r", "\xC3\xA9Zg="}) {
+            ASSERT_EQUAL(SGetBase64DecodedSize(invalid), 0);
+            ASSERT_EQUAL(SDecodeBase64(invalid), "");
+        }
     }
 
     void testSHMACSHA1()

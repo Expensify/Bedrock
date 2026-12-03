@@ -22,7 +22,6 @@
 #include <zlib.h>
 
 #include <mbedtls/aes.h>
-#include <mbedtls/base64.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
@@ -2457,41 +2456,123 @@ string SHashSHA256(string_view buffer)
 
 // --------------------------------------------------------------------------
 
+static constexpr char BASE64_ALPHABET[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int SGetBase64DigitValue(unsigned char digit)
+{
+    if (digit >= 'A' && digit <= 'Z') {
+        return digit - 'A';
+    }
+    if (digit >= 'a' && digit <= 'z') {
+        return digit - 'a' + 26;
+    }
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0' + 52;
+    }
+    if (digit == '+') {
+        return 62;
+    }
+    if (digit == '/') {
+        return 63;
+    }
+    return -1;
+}
+
 string SEncodeBase64(const unsigned char* buffer, size_t size)
 {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_encode(0, 0, &olen, buffer, size);
-
-    // Next, do the encode
     string out;
-    out.resize(olen - 1); // -1 because trailing 0 is implied
-    mbedtls_base64_encode((unsigned char*) &out[0], olen, &olen, buffer, size);
+    out.reserve((size + 2) / 3 * 4);
+    for (size_t i = 0; i < size; i += 3) {
+        const size_t remaining = size - i;
+        uint32_t group = static_cast<uint32_t>(buffer[i]) << 16;
+        if (remaining > 1) {
+            group |= static_cast<uint32_t>(buffer[i + 1]) << 8;
+        }
+        if (remaining > 2) {
+            group |= buffer[i + 2];
+        }
+        out += BASE64_ALPHABET[(group >> 18) & 0x3F];
+        out += BASE64_ALPHABET[(group >> 12) & 0x3F];
+        out += remaining > 1 ? BASE64_ALPHABET[(group >> 6) & 0x3F] : '=';
+        out += remaining > 2 ? BASE64_ALPHABET[group & 0x3F] : '=';
+    }
     return out;
 }
 
 string SEncodeBase64(string_view bufferString)
 {
-    return SEncodeBase64((unsigned char*) (bufferString.empty() ? "" : bufferString.data()), bufferString.size());
+    return SEncodeBase64(reinterpret_cast<const unsigned char*>(bufferString.data()), bufferString.size());
 }
 
 // --------------------------------------------------------------------------
+size_t SGetBase64DecodedSize(string_view buffer)
+{
+    size_t digitCount = 0;
+    size_t paddingCount = 0;
+    for (size_t i = 0; i < buffer.size(); i++) {
+        bool hasSpaces = false;
+        while (i < buffer.size() && buffer[i] == ' ') {
+            i++;
+            hasSpaces = true;
+        }
+
+        // Spaces are allowed at the end of the input and of each line, but not inside a line.
+        if (i == buffer.size()) {
+            break;
+        }
+        if (buffer[i] == '\n' || (buffer[i] == '\r' && i + 1 < buffer.size() && buffer[i + 1] == '\n')) {
+            continue;
+        }
+        if (hasSpaces) {
+            return 0;
+        }
+        if (buffer[i] == '=') {
+            if (++paddingCount > 2) {
+                return 0;
+            }
+        } else if (paddingCount || SGetBase64DigitValue(buffer[i]) < 0) {
+            return 0;
+        }
+        digitCount++;
+    }
+    if ((digitCount - paddingCount) % 4 == 1 || digitCount % 4) {
+        return 0;
+    }
+    return digitCount / 4 * 3 - paddingCount;
+}
+
 string SDecodeBase64(const unsigned char* buffer, size_t size)
 {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_decode(0, 0, &olen, buffer, size);
-
-    // Next, do the decode
-    string out;
-    out.resize(olen);
-    mbedtls_base64_decode((unsigned char*) &out[0], olen, &olen, buffer, size);
-    return out;
+    return SDecodeBase64(string_view(reinterpret_cast<const char*>(buffer), size));
 }
 
 string SDecodeBase64(string_view bufferString)
 {
-    return SDecodeBase64((unsigned char*) (bufferString.empty() ? "" : bufferString.data()), bufferString.size());
+    const size_t decodedSize = SGetBase64DecodedSize(bufferString);
+    string out;
+    if (!decodedSize) {
+        return out;
+    }
+    out.reserve(decodedSize + 2);
+    uint32_t group = 0;
+    int digitsInGroup = 0;
+    for (const char digit : bufferString) {
+        if (digit == ' ' || digit == '\r' || digit == '\n') {
+            continue;
+        }
+        group = (group << 6) | (digit == '=' ? 0 : SGetBase64DigitValue(digit));
+        if (++digitsInGroup == 4) {
+            out += static_cast<char>(group >> 16);
+            out += static_cast<char>(group >> 8);
+            out += static_cast<char>(group);
+            group = 0;
+            digitsInGroup = 0;
+        }
+    }
+
+    // The padding digits decode to bytes that aren't part of the data.
+    out.resize(decodedSize);
+    return out;
 }
 
 // --------------------------------------------------------------------------
