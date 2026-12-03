@@ -79,7 +79,6 @@ private:
     // The purpose of this is to be able to shut down when no activity is happening.
     void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, uint64_t timeoutMS = (5 * 60 * 1000));
 
-    // Overload of function above to accept the idle timeout as a duration.
     void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout);
 
     static int getHTTPResponseCode(const string& methodLine, const int defaultStatusCode = 400);
