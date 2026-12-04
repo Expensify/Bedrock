@@ -14,6 +14,7 @@
 
 #include <bedrockVersion.h>
 #include <BedrockCore.h>
+#include <BedrockMetrics.h>
 #include <BedrockPlugin.h>
 #include <libstuff/libstuff.h>
 #include <libstuff/SRandom.h>
@@ -79,6 +80,13 @@ void BedrockServer::syncWrapper()
 shared_ptr<SQLitePool> BedrockServer::getDBPool()
 {
     return atomic_load(&_dbPool);
+}
+
+void BedrockServer::recordMetric(const Metric& metric)
+{
+    if (_metricRouter) {
+        _metricRouter->record(metric);
+    }
 }
 
 void BedrockServer::sync()
@@ -790,6 +798,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                         // done, and we just need to respond. A competing writer can cause a conflict even after
                         // processCommand has finished.
                         SQLiteCore::COMMIT_RESULT commitResult = SQLiteCore::COMMIT_RESULT::CONFLICT;
+                        bool commitConflict = false;
                         uint64_t transactionID = 0;
                         string transactionHash;
 
@@ -807,7 +816,9 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             } catch (const SException& e) {
                                 SINFO("Command '" << command->getMethodName() << "' timed out before commit.");
                             }
-                            commitResult = core.commit(*_syncNode, transactionID, transactionHash, command->getMethodName(), enableOnPrepareNotifications, onPrepareHandler, timeToCommit, &command->shouldAbort);
+                            commitResult = core.commit(*_syncNode, transactionID, transactionHash, command->getMethodName(),
+                                                       enableOnPrepareNotifications, onPrepareHandler, timeToCommit,
+                                                       &command->shouldAbort, &commitConflict);
 
                             if (getState() != SQLiteNodeState::LEADING) {
                                 SINFO("Stopped leading while trying to commit, will retry.");
@@ -843,6 +854,14 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             // One of the reasons the commit failed might be because of a timeout. If that's the case,
                             // then we skip this part since everything will be done in the method call above.
                             SINFO("Conflict, abort, or state change committing " << command->request.methodLine);
+                            if (commitConflict) {
+                                recordMetric(Metric{
+                                    .name = "bedrock.multiwrite.conflicts",
+                                    .type = MetricType::Counter,
+                                    .value = 1,
+                                    .tags = {{"command", MetricCommandName(command->request)}},
+                                });
+                            }
                             if (_enableConflictPageLocks) {
                                 lastConflictLocation = db.getLastConflictLocation();
 
@@ -1104,6 +1123,26 @@ BedrockServer::BedrockServer(const SData& args_)
     }
     SINFO("Creating BedrockServer with plugins: " << SComposeList(pluginString));
 
+    list<string> metricPluginNameList = SParseList(args["-metricPlugins"]);
+    if (!metricPluginNameList.empty()) {
+        SINFO("Loading metric plugins: " << args["-metricPlugins"]);
+        for (string& pluginName : metricPluginNameList) {
+            auto it = BedrockMetricPlugin::g_registeredMetricPluginList.find(SToUpper(pluginName));
+            if (it == BedrockMetricPlugin::g_registeredMetricPluginList.end()) {
+                SERROR("Cannot find metric plugin '" << pluginName << "', aborting.");
+            }
+            shared_ptr<BedrockMetricPlugin> metricPlugin(it->second(args));
+            metricPlugins.emplace(SToUpper(metricPlugin->getName()), move(metricPlugin));
+        }
+        _metricRouter = make_shared<BedrockMetricRouter>();
+        for (const auto& plugin : metricPlugins) {
+            _metricRouter->addPlugin(plugin.second);
+        }
+        SetGlobalMetricRouter(_metricRouter);
+    } else {
+        SINFO("No metric plugins configured.");
+    }
+
     // If `versionOverride` is set, we throw away what we just did and use the overridden value.
     // We'll destruct, sort, and then reconstruct the version string passed in so we aren't relying
     // on the operator to know that they must be sorted.
@@ -1171,6 +1210,7 @@ BedrockServer::BedrockServer(const SData& args_)
 
 BedrockServer::~BedrockServer()
 {
+    SetGlobalMetricRouter(nullptr);
     // Shut down the sync thread, (which will shut down worker threads in turn).
     SINFO("Closing sync thread '" << _syncThreadName << "'");
     if (_syncThread.joinable()) {
@@ -1185,6 +1225,10 @@ BedrockServer::~BedrockServer()
     // Delete our plugins.
     for (auto& p : plugins) {
         delete p.second;
+    }
+
+    for (auto& p : metricPlugins) {
+        p.second->stop();
     }
 
     shutdownTimer.serverDestructor = chrono::steady_clock::now();
@@ -1223,6 +1267,9 @@ void BedrockServer::prePoll(fd_map& fdm)
         SFDset(fdm, _controlPort->s, SREADEVTS);
     }
     for (const auto& p : _portPluginMap) {
+        SFDset(fdm, p.first->s, SREADEVTS);
+    }
+    for (const auto& p : _metricPortPluginMap) {
         SFDset(fdm, p.first->s, SREADEVTS);
     }
 }
@@ -1271,6 +1318,31 @@ void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity)
                         } else {
                             SWARN("Failed opening port '" << portHost << "' for plugin '" << plugin.second->getName() << "'");
                         }
+                    }
+                }
+            }
+        }
+
+        if (_shutdownState.load() == RUNNING) {
+            for (const auto& plugin : metricPlugins) {
+                string portHost = plugin.second->getPort();
+                if (portHost.empty()) {
+                    continue;
+                }
+                bool alreadyOpened = false;
+                for (const auto& pluginPort : _metricPortPluginMap) {
+                    if (pluginPort.second == plugin.second.get()) {
+                        alreadyOpened = true;
+                        break;
+                    }
+                }
+                if (!alreadyOpened) {
+                    SINFO("Opening port '" << portHost << "' for metric plugin '" << plugin.second->getName() << "'");
+                    auto port = openPort(portHost);
+                    if (port) {
+                        _metricPortPluginMap[move(port)] = plugin.second.get();
+                    } else {
+                        SWARN("Failed opening port '" << portHost << "' for metric plugin '" << plugin.second->getName() << "'");
                     }
                 }
             }
@@ -1397,6 +1469,96 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command)
 
     // Finalize timing info even for commands we won't respond to (this makes this data available in logs).
     command->finalizeTimingInfo();
+
+    const string commandName = MetricCommandName(command->request);
+    auto emitTiming = [&](const string& name, const string& phase, uint64_t us) {
+        if (!us) {
+            return;
+        }
+        vector<pair<string, string>> tags = {{"command", commandName}};
+        if (!phase.empty()) {
+            tags.emplace_back("phase", phase);
+        }
+        recordMetric(Metric{
+            .name = name,
+            .type = MetricType::Timing,
+            .value = us / 1000.0,
+            .tags = move(tags),
+        });
+    };
+
+    struct TimingMetricSpec
+    {
+        const char* field;
+        const char* name;
+        const char* phase;
+    };
+    static constexpr TimingMetricSpec timingMetrics[] = {
+        {"prePeekTime", "bedrock.request.phase.duration", "pre_peek"},
+        {"peekTime", "bedrock.request.phase.duration", "peek"},
+        {"processTime", "bedrock.request.phase.duration", "process"},
+        {"postProcessTime", "bedrock.request.phase.duration", "post_process"},
+        {"unaccountedTime", "bedrock.request.phase.duration", "unaccounted"},
+        {"commitWorkerTime", "bedrock.request.phase.duration", "commit_worker"},
+        {"queueWorkerTime", "bedrock.request.phase.duration", "queue_worker"},
+        {"queueBlockingTime", "bedrock.request.phase.duration", "queue_blocking"},
+        {"queuePageLockTime", "bedrock.request.phase.duration", "queue_page_lock"},
+        {"commandThreadTime", "bedrock.request.phase.duration", "command_thread"},
+        {"dbHandleTime", "bedrock.request.phase.duration", "db_handle"},
+        {"blockingCommitPrePeekTime", "bedrock.request.blocking_commit_phase.duration", "pre_peek"},
+        {"blockingCommitPeekTime", "bedrock.request.blocking_commit_phase.duration", "peek"},
+        {"blockingCommitProcessTime", "bedrock.request.blocking_commit_phase.duration", "process"},
+        {"blockingCommitPostProcessTime", "bedrock.request.blocking_commit_phase.duration", "post_process"},
+        {"blockingCommitCommitTime", "bedrock.request.blocking_commit_phase.duration", "commit"},
+        {"upstreamPrePeekTime", "bedrock.upstream_request.phase.duration", "pre_peek"},
+        {"upstreamPeekTime", "bedrock.upstream_request.phase.duration", "peek"},
+        {"upstreamProcessTime", "bedrock.upstream_request.phase.duration", "process"},
+        {"upstreamPostProcessTime", "bedrock.upstream_request.phase.duration", "post_process"},
+        {"upstreamUnaccountedTime", "bedrock.upstream_request.phase.duration", "unaccounted"},
+        {"upstreamCommitWorkerTime", "bedrock.upstream_request.phase.duration", "commit_worker"},
+        {"upstreamQueueWorkerTime", "bedrock.upstream_request.phase.duration", "queue_worker"},
+        {"upstreamQueueBlockingTime", "bedrock.upstream_request.phase.duration", "queue_blocking"},
+        {"upstreamQueuePageLockTime", "bedrock.upstream_request.phase.duration", "queue_page_lock"},
+        {"upstreamCommandThreadTime", "bedrock.upstream_request.phase.duration", "command_thread"},
+        {"upstreamDbHandleTime", "bedrock.upstream_request.phase.duration", "db_handle"},
+        {"upstreamBlockingCommitPrePeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_pre_peek"},
+        {"upstreamBlockingCommitPeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_peek"},
+        {"upstreamBlockingCommitProcessTime", "bedrock.upstream_request.phase.duration", "blocking_commit_process"},
+        {"upstreamBlockingCommitPostProcessTime", "bedrock.upstream_request.phase.duration", "blocking_commit_post_process"},
+        {"upstreamBlockingCommitCommitTime", "bedrock.upstream_request.phase.duration", "blocking_commit_commit"},
+    };
+    for (const auto& metric : timingMetrics) {
+        emitTiming(metric.name, metric.phase, command->response.calcU64(metric.field));
+    }
+    emitTiming("bedrock.request.duration", "", command->response.calcU64("totalTime"));
+    emitTiming("bedrock.upstream_request.duration", "", command->response.calcU64("upstreamTotalTime"));
+
+    struct ExecutionMetricSpec
+    {
+        int count;
+        const char* phase;
+    };
+    const ExecutionMetricSpec executionMetrics[] = {
+        {command->prePeekCount, "pre_peek"},
+        {command->peekCount, "peek"},
+        {command->processCount, "process"},
+        {command->postProcessCount, "post_process"},
+    };
+    for (const auto& metric : executionMetrics) {
+        if (metric.count) {
+            recordMetric(Metric{
+                .name = "bedrock.request.phase.executions",
+                .type = MetricType::Counter,
+                .value = (double) metric.count,
+                .tags = {{"command", commandName}, {"phase", metric.phase}},
+            });
+        }
+    }
+
+    uint64_t totalTimeUS = command->response.calcU64("totalTime");
+    if (totalTimeUS > 30'000'000) {
+        emitTiming("bedrock.slow_request.duration", "", totalTimeUS);
+    }
 
     // Don't reply to commands with pseudo-clients (i.e., commands that we generated by other commands, or using
     // `Connection: forget`.
@@ -2084,6 +2246,7 @@ void BedrockServer::_beginShutdown(const string& reason, bool detach)
             _commandPortPrivate = nullptr;
             if (!_detach) {
                 _controlPort = nullptr;
+                _metricPortPluginMap.clear();
             }
             _portPluginMap.clear();
             _shutdownState.store(START_SHUTDOWN);
@@ -2220,6 +2383,9 @@ void BedrockServer::_acceptSockets()
         for (auto& p : _portPluginMap) {
             portList.push_back(reference_wrapper<const unique_ptr<Port>>(p.first));
         }
+        for (auto& p : _metricPortPluginMap) {
+            portList.push_back(reference_wrapper<const unique_ptr<Port>>(p.first));
+        }
 
         // Try each port.
         for (auto portWrapper : portList) {
@@ -2260,6 +2426,12 @@ void BedrockServer::_acceptSockets()
                     socket.data = plugin->second;
                     // Call the plugin's handler.
                     plugin->second->onPortAccept(&socket);
+                } else {
+                    auto metricPlugin = _metricPortPluginMap.find(port);
+                    if (metricPlugin != _metricPortPluginMap.end()) {
+                        socket.data = metricPlugin->second;
+                        metricPlugin->second->onPortAccept(&socket);
+                    }
                 }
 
                 // And start up this socket's thread.
@@ -2409,6 +2581,10 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
         SInitialize(threadName);
         SINFO("[performance] Socket thread starting");
 
+        BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
+        uint64_t requestTimeoutMs = portPlugin ? portPlugin->getPortRequestTimeoutMs() : 0;
+        uint64_t requestDeadline = requestTimeoutMs ? socket.openTime + requestTimeoutMs * STIME_US_PER_MS : 0;
+
         // This outer loop just runs until the entire socket life cycle is done, meaning it deserializes a command,
         // waits for it to get processed, deserializes another, etc, until the socket gets closed.
         // This whole block is largely duplicated from `postPoll` and modified to work on a single non-blocking socket.
@@ -2426,12 +2602,31 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
 
             // As long as `poll` returns 0 we've timed out, indicating that we're still waiting for something to happen. In
             // that case, we'll loop again *unless* we're shutting down.
-            while (!(pollResult = poll(&pollStruct, 1, 1'000))) {
+            while (true) {
+                uint64_t now = STimeNow();
+                if (requestDeadline && now >= requestDeadline) {
+                    socket.shutdown(Socket::CLOSED);
+                    break;
+                }
+                uint64_t pollTimeoutMs = 1'000;
+                if (requestDeadline) {
+                    uint64_t remainingUS = requestDeadline - now;
+                    pollTimeoutMs = min<uint64_t>(pollTimeoutMs,
+                                                  (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
+                }
+                pollResult = poll(&pollStruct, 1, (int) pollTimeoutMs);
+                if (pollResult) {
+                    break;
+                }
                 if (_shutdownState != RUNNING) {
                     SINFO("Socket thread exiting because no data and shutting down.");
                     socket.shutdown(Socket::CLOSED);
                     break;
                 }
+            }
+
+            if (requestDeadline && STimeNow() >= requestDeadline) {
+                socket.shutdown(Socket::CLOSED);
             }
 
             // If the above loop didn't close the socket due to inactivity at shutdown, let's handle the activity.
@@ -2455,13 +2650,12 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
                 SData request;
 
                 // If the socket is owned by a plugin, we let the plugin populate our request.
-                BedrockPlugin* plugin = static_cast<BedrockPlugin*>(socket.data);
-                if (plugin) {
+                if (portPlugin) {
                     // Call the plugin's handler.
-                    plugin->onPortRecv(&socket, request);
+                    portPlugin->onPortRecv(&socket, request);
                     if (!request.empty()) {
                         // If it populated our request, then we'll save the plugin name so we can handle the response.
-                        request["plugin"] = plugin->getName();
+                        request["plugin"] = portPlugin->getName();
                     }
                 } else {
                     // Otherwise, handle any default request.
