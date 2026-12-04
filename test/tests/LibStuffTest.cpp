@@ -30,6 +30,8 @@ struct LibStuff : tpunit::TestFixture
 {
     LibStuff() : tpunit::TestFixture(true, "LibStuff",
                                      TEST(LibStuff::testEncryptDecrpyt),
+                                     TEST(LibStuff::testSHash),
+                                     TEST(LibStuff::testBase64),
                                      TEST(LibStuff::testSHMACSHA1),
                                      TEST(LibStuff::testSHMACSHA256),
                                      TEST(LibStuff::testJSONDecode),
@@ -151,6 +153,54 @@ struct LibStuff : tpunit::TestFixture
         const string decrypted = SAESDecrypt(encrypted, iv, key);
         ASSERT_TRUE(clearText != encrypted);
         ASSERT_EQUAL(clearText, decrypted);
+
+        // A fixed ciphertext, so changing the crypto library can't silently break data that is already stored.
+        const string storedCiphertext = SStrFromHex("712A615D0A6E74AEB63C66A11B11B20EA166014DB80AB38438617B238D9AF757");
+        ASSERT_EQUAL(encrypted, storedCiphertext);
+        ASSERT_EQUAL(SAESDecrypt(storedCiphertext, iv, key), clearText);
+    }
+
+    void testSHash()
+    {
+        ASSERT_EQUAL(SToHex(SHashSHA1("")), "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709");
+        ASSERT_EQUAL(SToHex(SHashSHA1("abc")), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+        ASSERT_EQUAL(SToHex(SHashSHA256("")), "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
+        ASSERT_EQUAL(SToHex(SHashSHA256("abc")), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
+    }
+
+    void testBase64()
+    {
+        // Test vectors from RFC 4648.
+        const vector<pair<string, string>> vectors = {{"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"}, {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"}};
+        for (const auto& [decoded, encoded] : vectors) {
+            ASSERT_EQUAL(SEncodeBase64(decoded), encoded);
+            ASSERT_EQUAL(SDecodeBase64(encoded), decoded);
+            ASSERT_EQUAL(SVerifyBase64(encoded), !decoded.empty());
+        }
+        const string allBytes = [] {
+            string bytes;
+            for (int byte = 0; byte < 256; byte++) {
+                bytes += static_cast<char>(byte);
+            }
+            return bytes;
+        }();
+        ASSERT_EQUAL(SDecodeBase64(SEncodeBase64(allBytes)), allBytes);
+
+        // Whitespace anywhere is ignored.
+        ASSERT_EQUAL(SDecodeBase64("Zm9v\nYmFy"), "foobar");
+        ASSERT_EQUAL(SDecodeBase64("  Zm 9v\t\r\nYmFy  "), "foobar");
+        ASSERT_TRUE(SVerifyBase64("Zm9v\r\nYmFy"));
+
+        // Data after the padding is rejected, including when it starts in a later chunk.
+        const string paddedChunk = SEncodeBase64(string(3070, 'x'));
+        ASSERT_EQUAL(paddedChunk.size(), 4096);
+        ASSERT_TRUE(SVerifyBase64(paddedChunk + "\n"));
+        ASSERT_FALSE(SVerifyBase64(paddedChunk + "Zm9v"));
+
+        for (const string& invalid : {"\n", "Zg", "Z===", "Zg=A", "Zg==Zm9v", "Zm9!", "Zm9v-YmFy", "\xC3\xA9Zg="}) {
+            ASSERT_FALSE(SVerifyBase64(invalid));
+            ASSERT_EQUAL(SDecodeBase64(invalid), "");
+        }
     }
 
     void testSHMACSHA1()

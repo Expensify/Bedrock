@@ -21,10 +21,9 @@
 #include <sys/stat.h>
 #include <zlib.h>
 
-#include <mbedtls/aes.h>
-#include <mbedtls/base64.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
 #include <libstuff/JSON/Value.h>
 #include <libstuff/SQResult.h>
@@ -2192,26 +2191,45 @@ string SGetPeerName(int s)
 }
 
 // --------------------------------------------------------------------------
-string SAESEncrypt(const string& buffer, const string& ivStr, const string& key)
+// Runs AES-256-CBC over input, which must be a whole number of blocks, and leaves iv set to the last ciphertext block.
+static string SAESCryptCBC(const string& input, unsigned char* iv, const string& key, bool isEncrypt)
 {
     SASSERT(key.size() == SAES_KEY_SIZE);
+
+    // EVP_CipherUpdate takes the input length as an int.
+    if (input.size() > static_cast<size_t>(INT_MAX)) {
+        STHROW("Buffer too large to AES encrypt or decrypt");
+    }
+    const unique_ptr<EVP_CIPHER_CTX, void (*)(EVP_CIPHER_CTX*)> context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    string output(input.size(), '\0');
+    int updateSize = 0;
+    int finalSize = 0;
+    if (!context ||
+        EVP_CipherInit_ex(context.get(), EVP_aes_256_cbc(), nullptr, reinterpret_cast<const unsigned char*>(key.data()), iv, isEncrypt) != 1 ||
+        EVP_CIPHER_CTX_set_padding(context.get(), 0) != 1 ||
+        EVP_CipherUpdate(context.get(), reinterpret_cast<unsigned char*>(output.data()), &updateSize, reinterpret_cast<const unsigned char*>(input.data()), static_cast<int>(input.size())) != 1 ||
+        EVP_CipherFinal_ex(context.get(), reinterpret_cast<unsigned char*>(output.data()) + updateSize, &finalSize) != 1 ||
+        static_cast<size_t>(updateSize + finalSize) != input.size()) {
+        ERR_clear_error();
+        STHROW("AES-CBC failed");
+    }
+    if (!input.empty()) {
+        memcpy(iv, (isEncrypt ? output : input).data() + input.size() - SAES_BLOCK_SIZE, SAES_BLOCK_SIZE);
+    }
+    return output;
+}
+
+string SAESEncrypt(const string& buffer, const string& ivStr, const string& key)
+{
     // Pad the buffer to land on SAES_BLOCK_SIZE boundary (required).
     string paddedBuffer = buffer;
     if (buffer.size() % SAES_BLOCK_SIZE != 0) {
         paddedBuffer.append(SAES_BLOCK_SIZE - ((int) buffer.size() % SAES_BLOCK_SIZE), (char) 0);
     }
 
-    // Encrypt
     unsigned char iv[SAES_BLOCK_SIZE];
     memcpy(iv, ivStr.c_str(), SAES_BLOCK_SIZE);
-    mbedtls_aes_context ctx;
-    mbedtls_aes_setkey_enc(&ctx, (unsigned char*) key.c_str(), 8 * SAES_KEY_SIZE);
-    string encryptedBuffer;
-    encryptedBuffer.resize(paddedBuffer.size());
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_ENCRYPT, (int) paddedBuffer.size(), iv, (unsigned char*) paddedBuffer.c_str(),
-                          (unsigned char*) encryptedBuffer.c_str());
-
-    return encryptedBuffer;
+    return SAESCryptCBC(paddedBuffer, iv, key, true);
 }
 
 // --------------------------------------------------------------------------
@@ -2246,13 +2264,8 @@ string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, unsign
         return "";
     }
 
-    // Decrypt
-    mbedtls_aes_context ctx;
-    string decryptedBuffer;
+    string decryptedBuffer = SAESCryptCBC(buffer, iv, key, false);
     decryptedBuffer.resize(bufferSize);
-    mbedtls_aes_setkey_dec(&ctx, (unsigned char*) key.c_str(), 8 * SAES_KEY_SIZE);
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, (int) buffer.size(), iv, (unsigned char*) buffer.c_str(),
-                          (unsigned char*) decryptedBuffer.c_str());
     return decryptedBuffer;
 }
 
@@ -2439,17 +2452,19 @@ uint64_t SFileSize(const string& path)
 
 string SHashSHA1(string_view buffer)
 {
-    string result;
-    result.resize(20);
-    mbedtls_sha1((unsigned char*) (buffer.empty() ? "" : buffer.data()), buffer.size(), (unsigned char*) &result[0]);
+    string result(SHA_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha1(), nullptr) != 1) {
+        STHROW("SHA-1 hashing failed");
+    }
     return result;
 }
 
 string SHashSHA256(string_view buffer)
 {
-    string result;
-    result.resize(32);
-    mbedtls_sha256((unsigned char*) (buffer.empty() ? "" : buffer.data()), buffer.size(), (unsigned char*) &result[0], 0);
+    string result(SHA256_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha256(), nullptr) != 1) {
+        STHROW("SHA-256 hashing failed");
+    }
     return result;
 }
 
@@ -2457,39 +2472,93 @@ string SHashSHA256(string_view buffer)
 
 string SEncodeBase64(const unsigned char* buffer, size_t size)
 {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_encode(0, 0, &olen, buffer, size);
-
-    // Next, do the encode
-    string out;
-    out.resize(olen - 1); // -1 because trailing 0 is implied
-    mbedtls_base64_encode((unsigned char*) &out[0], olen, &olen, buffer, size);
+    // EVP_EncodeBlock takes and returns an int.
+    if (size > static_cast<size_t>(INT_MAX) / 4 * 3) {
+        STHROW("Buffer too large to base64 encode");
+    }
+    string out((size + 2) / 3 * 4, '\0');
+    const int encodedSize = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), buffer, static_cast<int>(size));
+    out.resize(encodedSize);
     return out;
 }
 
 string SEncodeBase64(string_view bufferString)
 {
-    return SEncodeBase64((unsigned char*) (bufferString.empty() ? "" : bufferString.data()), bufferString.size());
+    return SEncodeBase64(reinterpret_cast<const unsigned char*>(bufferString.data()), bufferString.size());
 }
 
 // --------------------------------------------------------------------------
+// Decodes base64 with OpenSSL, appending to output when it isn't null. Returns the decoded size, or -1 if the input is invalid.
+// The input goes through in chunks, so validating without an output needs no buffer the size of the input.
+static ssize_t SDecodeBase64Chunked(string_view buffer, string* output)
+{
+    // OpenSSL treats '-' as the end of the data, as in PEM, and would silently drop everything after it.
+    if (buffer.find('-') != string_view::npos) {
+        return -1;
+    }
+
+    const unique_ptr<EVP_ENCODE_CTX, void (*)(EVP_ENCODE_CTX*)> context(EVP_ENCODE_CTX_new(), EVP_ENCODE_CTX_free);
+    if (!context) {
+        STHROW("EVP_ENCODE_CTX_new failed");
+    }
+    EVP_DecodeInit(context.get());
+
+    // Each chunk decodes to at most 3/4 of its size, plus up to one line the decoder held back from the previous chunk.
+    constexpr size_t CHUNK_SIZE = 4096;
+    unsigned char decodedChunk[CHUNK_SIZE];
+    ssize_t decodedSize = 0;
+    bool isEndReached = false;
+    for (size_t offset = 0; offset < buffer.size(); offset += CHUNK_SIZE) {
+        const string_view chunk = buffer.substr(offset, CHUNK_SIZE);
+
+        // After the padding, only trailing whitespace may follow.
+        if (isEndReached) {
+            if (chunk.find_first_not_of(" \t\r\n") != string_view::npos) {
+                return -1;
+            }
+            continue;
+        }
+        int chunkSize = 0;
+        const int result = EVP_DecodeUpdate(context.get(), decodedChunk, &chunkSize, reinterpret_cast<const unsigned char*>(chunk.data()), static_cast<int>(chunk.size()));
+        if (result < 0) {
+            ERR_clear_error();
+            return -1;
+        }
+        isEndReached = result == 0;
+        decodedSize += chunkSize;
+        if (output) {
+            output->append(reinterpret_cast<const char*>(decodedChunk), chunkSize);
+        }
+    }
+    int finalSize = 0;
+    if (EVP_DecodeFinal(context.get(), decodedChunk, &finalSize) != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    if (output) {
+        output->append(reinterpret_cast<const char*>(decodedChunk), finalSize);
+    }
+    return decodedSize + finalSize;
+}
+
+bool SVerifyBase64(string_view buffer)
+{
+    return SDecodeBase64Chunked(buffer, nullptr) > 0;
+}
+
 string SDecodeBase64(const unsigned char* buffer, size_t size)
 {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_decode(0, 0, &olen, buffer, size);
-
-    // Next, do the decode
-    string out;
-    out.resize(olen);
-    mbedtls_base64_decode((unsigned char*) &out[0], olen, &olen, buffer, size);
-    return out;
+    return SDecodeBase64(string_view(reinterpret_cast<const char*>(buffer), size));
 }
 
 string SDecodeBase64(string_view bufferString)
 {
-    return SDecodeBase64((unsigned char*) (bufferString.empty() ? "" : bufferString.data()), bufferString.size());
+    string out;
+    out.reserve(bufferString.size() / 4 * 3);
+    if (SDecodeBase64Chunked(bufferString, &out) < 0) {
+        return "";
+    }
+    return out;
 }
 
 // --------------------------------------------------------------------------
