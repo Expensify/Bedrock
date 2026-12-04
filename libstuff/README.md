@@ -39,6 +39,5 @@ If you do find some place that needs to be faster, then by all means optimize th
 Included within libstuff are a couple truly amazing open source libraries.  You don't need to worry about the details as libstuff aims to encapsulate them behind a simple, consistent interface.  But they include:
 
 * [SQLite](http://sqlite.org/) - The most widely used and truly incredible database engine on the planet
-* [mbed TLS](https://tls.mbed.org/) - A super slick encryption and SSL library
 
-These are packaged inside of libstuff so you needn't deal with downloading and compling them yourself.
+These are packaged inside of libstuff so you needn't deal with downloading and compling them yourself. For hashing, encryption and TLS, libstuff links the system [OpenSSL](https://www.openssl.org/).
