@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include <libstuff/SData.h>
 #include <libstuff/SHTTPResponseParser.h>
 #include <libstuff/STCPManager.h>
@@ -76,6 +78,8 @@ private:
     // This is a total amount of milliseconds of idle activity since the last send on a socket before killing it.
     // The purpose of this is to be able to shut down when no activity is happening.
     void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, uint64_t timeoutMS = (5 * 60 * 1000));
+
+    void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout);
 
     static int getHTTPResponseCode(const string& methodLine, const int defaultStatusCode = 400);
 
