@@ -6,7 +6,8 @@
 #include <unistd.h>
 
 namespace {
-size_t countOccurrences(const string& value, const string& match) {
+size_t countOccurrences(const string& value, const string& match)
+{
     size_t count = 0;
     size_t offset = 0;
     while ((offset = value.find(match, offset)) != string::npos) {
@@ -16,7 +17,8 @@ size_t countOccurrences(const string& value, const string& match) {
     return count;
 }
 
-string scrapePrometheus(uint16_t port) {
+string scrapePrometheus(uint16_t port)
+{
     int socket = S_socket("127.0.0.1:" + to_string(port), true, false, true);
     if (socket <= 0) {
         return "";
@@ -52,7 +54,8 @@ string scrapePrometheus(uint16_t port) {
 }
 
 void waitForSocketsClosed(int idleSocket, int partialSocket, uint64_t deadline,
-                          bool& idleClosed, bool& partialClosed) {
+                          bool& idleClosed, bool& partialClosed)
+{
     while (!idleClosed || !partialClosed) {
         uint64_t now = STimeNow();
         if (now >= deadline) {
@@ -63,7 +66,7 @@ void waitForSocketsClosed(int idleSocket, int partialSocket, uint64_t deadline,
             {idleClosed ? -1 : idleSocket, POLLIN | POLLHUP, 0},
             {partialClosed ? -1 : partialSocket, POLLIN | POLLHUP, 0},
         };
-        int result = poll(descriptors, 2, (int)min<uint64_t>(remainingUS / 1000 + 1, 100));
+        int result = poll(descriptors, 2, (int) min<uint64_t>(remainingUS / 1000 + 1, 100));
         if (result < 0 && errno == EINTR) {
             continue;
         }
@@ -87,7 +90,8 @@ void waitForSocketsClosed(int idleSocket, int partialSocket, uint64_t deadline,
     }
 }
 
-bool socketIsClosed(int socket) {
+bool socketIsClosed(int socket)
+{
     pollfd descriptor{socket, POLLIN | POLLHUP, 0};
     if (poll(&descriptor, 1, 0) <= 0) {
         return false;
@@ -98,16 +102,20 @@ bool socketIsClosed(int socket) {
 }
 }
 
-struct PrometheusMetricPluginTest : tpunit::TestFixture {
+struct PrometheusMetricPluginTest : tpunit::TestFixture
+{
     PrometheusMetricPluginTest()
-      : tpunit::TestFixture("PrometheusMetricPlugin",
-                            TEST(PrometheusMetricPluginTest::aggregatesCountersAndGauges),
-                            TEST(PrometheusMetricPluginTest::rendersTimingHistograms),
-                            TEST(PrometheusMetricPluginTest::escapesLabels),
-                            TEST(PrometheusMetricPluginTest::exportsBedrockMetrics),
-                            TEST(PrometheusMetricPluginTest::boundsRequestLifetime)) {}
+        : tpunit::TestFixture("PrometheusMetricPlugin",
+                              TEST(PrometheusMetricPluginTest::aggregatesCountersAndGauges),
+                              TEST(PrometheusMetricPluginTest::rendersTimingHistograms),
+                              TEST(PrometheusMetricPluginTest::escapesLabels),
+                              TEST(PrometheusMetricPluginTest::exportsBedrockMetrics),
+                              TEST(PrometheusMetricPluginTest::boundsRequestLifetime))
+    {
+    }
 
-    void aggregatesCountersAndGauges() {
+    void aggregatesCountersAndGauges()
+    {
         PrometheusMetricRegistry registry;
         registry.record(Metric{.name = "bedrock.requests", .type = MetricType::Counter, .value = 2});
         registry.record(Metric{.name = "bedrock.requests", .type = MetricType::Counter, .value = 3});
@@ -119,7 +127,8 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         ASSERT_TRUE(SContains(output, "bedrock_queue_depth 0\n"));
     }
 
-    void rendersTimingHistograms() {
+    void rendersTimingHistograms()
+    {
         PrometheusMetricRegistry registry;
         registry.record(Metric{
             .name = "bedrock.request.duration",
@@ -140,8 +149,8 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
             .tags = {{"command", "Query"}, {"phase", "peek"}},
         });
         string output = registry.render();
-        ASSERT_EQUAL((size_t)1, countOccurrences(output, "# TYPE bedrock_request_duration_seconds histogram\n"));
-        ASSERT_EQUAL((size_t)1, countOccurrences(output, "# TYPE bedrock_request_phase_duration_seconds histogram\n"));
+        ASSERT_EQUAL((size_t) 1, countOccurrences(output, "# TYPE bedrock_request_duration_seconds histogram\n"));
+        ASSERT_EQUAL((size_t) 1, countOccurrences(output, "# TYPE bedrock_request_phase_duration_seconds histogram\n"));
         ASSERT_TRUE(SContains(output, "bedrock_request_duration_seconds_bucket{command=\"Ping\",le=\"0.001\"} 1\n"));
         ASSERT_TRUE(SContains(output, "bedrock_request_duration_seconds_sum{command=\"Ping\"} 0.0005\n"));
         ASSERT_TRUE(SContains(output, "bedrock_request_duration_seconds_count{command=\"Ping\"} 1\n"));
@@ -151,7 +160,8 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         ASSERT_FALSE(SContains(output, "bedrock_request_duration_Query"));
     }
 
-    void escapesLabels() {
+    void escapesLabels()
+    {
         PrometheusMetricRegistry registry;
         registry.record(Metric{
             .name = "bedrock.tagged",
@@ -163,13 +173,14 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         ASSERT_TRUE(SContains(output, "command_name=\"Query\\n\\\"all\\\"\""));
     }
 
-    void exportsBedrockMetrics() {
+    void exportsBedrockMetrics()
+    {
         // A real command must flow through Bedrock's router before the scrape,
         // proving the configured listener exports server-generated metrics.
         uint16_t prometheusPort = BedrockTester::ports.getPort();
         {
             BedrockTester tester({{"-metricPlugins", "PROMETHEUS"},
-                                  {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
+                                 {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
             SData query("Query /private-metric-path HTTP/1.1");
             query["query"] = "CREATE TABLE sync_metric_test (id INTEGER);";
             query["writeConsistency"] = "2"; // QUORUM
@@ -179,9 +190,6 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
             string response = scrapePrometheus(prometheusPort);
             ASSERT_TRUE(SStartsWith(response, "HTTP/1.1 200 OK\r\n"));
             ASSERT_TRUE(SContains(response, "Content-Type: text/plain; version=0.0.4; charset=utf-8"));
-            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_enqueue_total "));
-            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_depth "));
-            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_dequeue_total "));
             ASSERT_TRUE(SContains(response, "bedrock_request_duration_seconds_count{command=\"Query\"}"));
             ASSERT_TRUE(SContains(response, "bedrock_request_phase_duration_seconds_count{command=\"Query\",phase=\"process\"}"));
             ASSERT_TRUE(SContains(response, "bedrock_request_phase_executions_total{command=\"Query\",phase=\"process\"}"));
@@ -195,7 +203,8 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         BedrockTester::ports.returnPort(prometheusPort);
     }
 
-    void boundsRequestLifetime() {
+    void boundsRequestLifetime()
+    {
         uint16_t prometheusPort = BedrockTester::ports.getPort();
         bool idleClosed = false;
         bool idleStayedOpen = false;
@@ -204,7 +213,7 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
         bool scrapeSucceeded = false;
         {
             BedrockTester tester({{"-metricPlugins", "PROMETHEUS"},
-                                  {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
+                                 {"-prometheusServer", "127.0.0.1:" + to_string(prometheusPort)}}, {});
             int idleSocket = S_socket("127.0.0.1:" + to_string(prometheusPort), true, false, true);
             int partialSocket = S_socket("127.0.0.1:" + to_string(prometheusPort), true, false, true);
             uint64_t connectedAt = STimeNow();

@@ -16,8 +16,8 @@ const vector<uint64_t> HISTOGRAM_BUCKETS = {
 bool setSocketSendTimeout(STCPManager::Socket* socket, uint64_t timeoutMs)
 {
     timeval timeout{
-        .tv_sec = (time_t)(timeoutMs / 1000),
-        .tv_usec = (suseconds_t)((timeoutMs % 1000) * 1000),
+        .tv_sec = (time_t) (timeoutMs / 1000),
+        .tv_usec = (suseconds_t) ((timeoutMs % 1000) * 1000),
     };
     return setsockopt(socket->s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
 }
@@ -32,7 +32,7 @@ string PrometheusMetricRegistry::_sanitizeName(const string& name)
     result.reserve(name.size());
     for (char c : name) {
         bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9') || c == '_' || c == ':';
+            (c >= '0' && c <= '9') || c == '_' || c == ':';
         result.push_back(valid ? c : '_');
     }
     if (result.empty() || (result[0] >= '0' && result[0] <= '9')) {
@@ -145,13 +145,16 @@ void PrometheusMetricRegistry::record(const Metric& metric)
         case MetricType::Counter:
             series.value += metric.sampleRate > 0 ? metric.value / metric.sampleRate : metric.value;
             break;
+
         case MetricType::Gauge:
             series.value = metric.value;
             break;
+
         case MetricType::Set:
             series.setValues.insert(metric.value);
             series.value = series.setValues.size();
             break;
+
         case MetricType::Histogram:
         case MetricType::Timing:
         case MetricType::Distribution:
@@ -202,7 +205,7 @@ string PrometheusMetricRegistry::render() const
                 ostringstream boundary;
                 boundary << setprecision(15) << bucketBoundary;
                 output << name << "_bucket" << _labels(series.tags, "le=\"" + boundary.str() + "\"")
-                       << " " << series.buckets[i] << "\n";
+                << " " << series.buckets[i] << "\n";
             }
             output << name << "_bucket" << _labels(series.tags, "le=\"+Inf\"") << " " << series.count << "\n";
             double sum = series.type == MetricType::Timing ? series.sum / 1000.0 : series.sum;
@@ -227,7 +230,7 @@ extern "C" BedrockMetricPlugin* BEDROCK_METRIC_PLUGIN_REGISTER_PROMETHEUS(const 
 }
 
 PrometheusMetricPlugin::PrometheusMetricPlugin(const SData& args)
-  : BedrockMetricPlugin(args), _listenHostPort(args["-prometheusServer"])
+    : BedrockMetricPlugin(args), _listenHostPort(args["-prometheusServer"])
 {
     if (_listenHostPort.empty()) {
         SERROR("Prometheus metric plugin requires -prometheusServer");

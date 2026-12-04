@@ -1487,7 +1487,8 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command)
         });
     };
 
-    struct TimingMetricSpec {
+    struct TimingMetricSpec
+    {
         const char* field;
         const char* name;
         const char* phase;
@@ -1532,7 +1533,8 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command)
     emitTiming("bedrock.request.duration", "", command->response.calcU64("totalTime"));
     emitTiming("bedrock.upstream_request.duration", "", command->response.calcU64("upstreamTotalTime"));
 
-    struct ExecutionMetricSpec {
+    struct ExecutionMetricSpec
+    {
         int count;
         const char* phase;
     };
@@ -2610,7 +2612,7 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
                 if (requestDeadline) {
                     uint64_t remainingUS = requestDeadline - now;
                     pollTimeoutMs = min<uint64_t>(pollTimeoutMs,
-                                                   (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
+                                                  (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
                 }
                 pollResult = poll(&pollStruct, 1, (int) pollTimeoutMs);
                 if (pollResult) {

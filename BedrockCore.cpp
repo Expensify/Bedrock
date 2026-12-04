@@ -8,10 +8,10 @@ namespace {
 void recordCommandTimeout(const unique_ptr<BedrockCommand>& command)
 {
     GlobalRecordMetric(Metric{
-        .name = "bedrock.command.timeouts",
-        .type = MetricType::Counter,
-        .value = 1,
-        .tags = {{"command", MetricCommandName(command->request)}},
+            .name = "bedrock.command.timeouts",
+            .type = MetricType::Counter,
+            .value = 1,
+            .tags = {{"command", MetricCommandName(command->request)}},
     });
 }
 }

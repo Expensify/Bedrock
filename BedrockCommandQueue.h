@@ -98,6 +98,7 @@ private:
     function<void(unique_ptr<BedrockCommand>&)> _endFunction;
 
     void _recordDepth(const string& operation);
+
     const string _metricName;
     atomic<size_t> _metricDepth{0};
 };

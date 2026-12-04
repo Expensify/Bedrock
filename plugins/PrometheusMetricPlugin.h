@@ -5,17 +5,18 @@
 // Converts event-style metric observations into the cumulative snapshot model
 // expected by Prometheus scrapers.
 class PrometheusMetricRegistry {
-  public:
+public:
     // Merge one observation into its counter, gauge, set, or histogram series.
     void record(const Metric& metric);
 
     // Return a stable snapshot in Prometheus text exposition format.
     string render() const;
 
-  private:
+private:
     // Stores both scalar state and histogram/set state so every MetricType can
     // be represented without changing the generic Metric model.
-    struct Series {
+    struct Series
+    {
         string renderedName;
         MetricType type;
         vector<pair<string, string>> tags;
@@ -41,7 +42,7 @@ class PrometheusMetricRegistry {
 };
 
 class PrometheusMetricPlugin : public BedrockMetricPlugin {
-  public:
+public:
     explicit PrometheusMetricPlugin(const SData& args);
 
     const string& getName() const override;
@@ -51,7 +52,7 @@ class PrometheusMetricPlugin : public BedrockMetricPlugin {
     void onPortAccept(STCPManager::Socket* socket) override;
     void onPortRecv(STCPManager::Socket* socket, SData& request) override;
 
-  private:
+private:
     // Prometheus text exposition format version advertised in Content-Type.
     static constexpr auto EXPOSITION_VERSION = "0.0.4";
 

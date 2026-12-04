@@ -1,10 +1,10 @@
 #include "BedrockMetricPlugin.h"
 #include "libstuff/libstuff.h"
 
-map<string, function<BedrockMetricPlugin*(const SData& args)>> BedrockMetricPlugin::g_registeredMetricPluginList;
+map<string, function<BedrockMetricPlugin* (const SData& args)>> BedrockMetricPlugin::g_registeredMetricPluginList;
 
 BedrockMetricPlugin::BedrockMetricPlugin(const SData& args, size_t maxQueueSize)
-  : _args(args), _maxQueueSize(maxQueueSize)
+    : _args(args), _maxQueueSize(maxQueueSize)
 {
 }
 
@@ -70,7 +70,7 @@ bool BedrockMetricPlugin::tryDequeue(Metric& out)
     if (_queue.empty()) {
         return false;
     }
-    out = std::move(_queue.front());
+    out = move(_queue.front());
     _queue.pop_front();
     return true;
 }
@@ -82,12 +82,14 @@ bool BedrockMetricPlugin::waitDequeue(Metric& out, uint64_t timeoutMs)
         if (_stopping.load()) {
             return false;
         }
-        _cv.wait_for(lock, chrono::milliseconds(timeoutMs), [&]{ return _stopping.load() || !_queue.empty(); });
+        _cv.wait_for(lock, chrono::milliseconds(timeoutMs), [&]{
+            return _stopping.load() || !_queue.empty();
+                                                                                                             });
         if (_queue.empty()) {
             return false;
         }
     }
-    out = std::move(_queue.front());
+    out = move(_queue.front());
     _queue.pop_front();
     return true;
 }
@@ -111,7 +113,9 @@ vector<Metric> BedrockMetricPlugin::waitAndDrain(size_t maxItems, uint64_t maxWa
         if (_stopping.load()) {
             return {};
         }
-        _cv.wait_for(lock, chrono::milliseconds(maxWaitMs), [&]{ return _stopping.load() || !_queue.empty(); });
+        _cv.wait_for(lock, chrono::milliseconds(maxWaitMs), [&]{
+            return _stopping.load() || !_queue.empty();
+                                                                                                             });
     }
     vector<Metric> batch;
     batch.reserve(maxItems);

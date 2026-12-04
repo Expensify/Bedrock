@@ -4,7 +4,7 @@
 #include <thread>
 
 class StatsDMetricPlugin : public BedrockMetricPlugin {
-  public:
+public:
     explicit StatsDMetricPlugin(const SData& args);
     ~StatsDMetricPlugin() override;
 
@@ -12,7 +12,7 @@ class StatsDMetricPlugin : public BedrockMetricPlugin {
 
     static string formatLine(const Metric& metric);
 
-  private:
+private:
     // Worker thread for draining and sending metrics.
     void _networkLoop();
 

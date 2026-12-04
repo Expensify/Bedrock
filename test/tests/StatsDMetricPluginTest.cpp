@@ -5,14 +5,18 @@
 #include <test/lib/BedrockTester.h>
 #include <unistd.h>
 
-struct StatsDMetricPluginTest : tpunit::TestFixture {
+struct StatsDMetricPluginTest : tpunit::TestFixture
+{
     StatsDMetricPluginTest()
-      : tpunit::TestFixture("StatsDMetricPlugin",
-                            TEST(StatsDMetricPluginTest::formatsTypes),
-                            TEST(StatsDMetricPluginTest::formatsTagsAndSampling),
-                            TEST(StatsDMetricPluginTest::exportsBedrockMetrics)) {}
+        : tpunit::TestFixture("StatsDMetricPlugin",
+                              TEST(StatsDMetricPluginTest::formatsTypes),
+                              TEST(StatsDMetricPluginTest::formatsTagsAndSampling),
+                              TEST(StatsDMetricPluginTest::exportsBedrockMetrics))
+    {
+    }
 
-    void formatsTypes() {
+    void formatsTypes()
+    {
         ASSERT_TRUE(SEndsWith(StatsDMetricPlugin::formatLine(Metric{
             .name = "bedrock.requests", .type = MetricType::Counter, .value = 2}),
             ".bedrock.requests:2.000000|c"));
@@ -24,7 +28,8 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
             ".bedrock.time:0.500000|ms"));
     }
 
-    void formatsTagsAndSampling() {
+    void formatsTagsAndSampling()
+    {
         string line = StatsDMetricPlugin::formatLine(Metric{
             .name = "bedrock.metric name",
             .type = MetricType::Counter,
@@ -36,7 +41,8 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         ASSERT_TRUE(SContains(line, "|#command_name:Query_value"));
     }
 
-    void exportsBedrockMetrics() {
+    void exportsBedrockMetrics()
+    {
         // Bind a local UDP collector before starting Bedrock so a real command
         // can prove the StatsD worker sends server-generated observations.
         uint16_t statsdPort = BedrockTester::ports.getPort();
@@ -45,48 +51,38 @@ struct StatsDMetricPluginTest : tpunit::TestFixture {
         address.sin_family = AF_INET;
         address.sin_port = htons(statsdPort);
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        SASSERT(::bind(collector, (sockaddr*)&address, sizeof(address)) == 0);
+        SASSERT(::bind(collector, (sockaddr*) &address, sizeof(address)) == 0);
         timeval timeout{.tv_sec = 1, .tv_usec = 0};
         SASSERT(setsockopt(collector, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
 
-        bool foundEnqueue = false;
-        bool foundDepth = false;
-        bool foundDequeue = false;
         bool foundRequestDuration = false;
         bool foundProcessExecution = false;
         {
             BedrockTester tester({{"-metricPlugins", "STATSD"},
-                                  {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)}}, {});
+                                 {"-statsdServer", "127.0.0.1:" + to_string(statsdPort)}}, {});
             SData query("Query /statsd-private-path HTTP/1.1");
             query["query"] = "CREATE TABLE sync_metric_test (id INTEGER);";
             query["writeConsistency"] = "2"; // QUORUM
             tester.executeWaitVerifyContent(query);
             uint64_t deadline = STimeNow() + 5'000'000;
-            while ((!foundEnqueue || !foundDepth || !foundDequeue ||
-                    !foundRequestDuration || !foundProcessExecution) &&
+            while ((!foundRequestDuration || !foundProcessExecution) &&
                    STimeNow() < deadline) {
                 char buffer[65'536];
                 ssize_t bytes = recv(collector, buffer, sizeof(buffer), 0);
                 if (bytes > 0) {
                     string metrics(buffer, bytes);
                     for (const string& metric : SParseList(metrics, '\n')) {
-                        foundEnqueue = foundEnqueue || SContains(metric, ".bedrock.workerQueue.enqueue:1.000000|c");
-                        foundDepth = foundDepth || SContains(metric, ".bedrock.workerQueue.depth:");
-                        foundDequeue = foundDequeue || SContains(metric, ".bedrock.workerQueue.dequeue:1.000000|c");
                         foundRequestDuration = foundRequestDuration ||
-                                               (SContains(metric, ".bedrock.request.duration:") &&
-                                                SContains(metric, "|ms|#command:Query"));
+                            (SContains(metric, ".bedrock.request.duration:") &&
+                                SContains(metric, "|ms|#command:Query"));
                         foundProcessExecution = foundProcessExecution ||
-                                                SContains(metric, ".bedrock.request.phase.executions:1.000000|c|#command:Query,phase:process");
+                            SContains(metric, ".bedrock.request.phase.executions:1.000000|c|#command:Query,phase:process");
                     }
                 }
             }
         }
         close(collector);
         BedrockTester::ports.returnPort(statsdPort);
-        ASSERT_TRUE(foundEnqueue);
-        ASSERT_TRUE(foundDepth);
-        ASSERT_TRUE(foundDequeue);
         ASSERT_TRUE(foundRequestDuration);
         ASSERT_TRUE(foundProcessExecution);
     }

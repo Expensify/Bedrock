@@ -14,7 +14,7 @@ extern "C" BedrockMetricPlugin* BEDROCK_METRIC_PLUGIN_REGISTER_STATSD(const SDat
 }
 
 StatsDMetricPlugin::StatsDMetricPlugin(const SData& args)
-  : BedrockMetricPlugin(args), _destHostPort(args["-statsdServer"])
+    : BedrockMetricPlugin(args), _destHostPort(args["-statsdServer"])
 {
     if (_destHostPort.empty()) {
         SERROR("StatsD metric plugin requires -statsdServer");
@@ -62,11 +62,17 @@ string StatsDMetricPlugin::_sanitizeTagValue(const string& value)
 {
     string out = value;
     for (char& c : out) {
-        if (c == '|') c = '_';
-        else if (c == ' ') c = '_';
-        else if (c == ',') c = '_';
-        else if (c == '\n') c = '_';
-        else if (c == ':') c = '_';
+        if (c == '|') {
+            c = '_';
+        } else if (c == ' ') {
+            c = '_';
+        } else if (c == ',') {
+            c = '_';
+        } else if (c == '\n') {
+            c = '_';
+        } else if (c == ':') {
+            c = '_';
+        }
     }
     return out;
 }
@@ -78,10 +84,15 @@ string StatsDMetricPlugin::formatLine(const Metric& m)
     string line = name + ":" + SToStr(m.value) + "|";
     switch (m.type) {
         case MetricType::Counter: line += "c"; break;
+
         case MetricType::Gauge: line += "g"; break;
+
         case MetricType::Timing: line += "ms"; break;
+
         case MetricType::Set: line += "s"; break;
+
         case MetricType::Histogram: line += "g"; break; // map to gauge
+
         case MetricType::Distribution: line += "g"; break; // map to gauge
     }
     if (m.sampleRate > 0.0 && m.sampleRate < 1.0) {

@@ -4,7 +4,8 @@
 #include <deque>
 #include <condition_variable>
 
-enum class MetricType {
+enum class MetricType
+{
     Counter,
     Gauge,
     Histogram,
@@ -13,7 +14,8 @@ enum class MetricType {
     Distribution
 };
 
-struct Metric {
+struct Metric
+{
     string name;
     MetricType type{MetricType::Counter};
     double value{0};
@@ -23,8 +25,8 @@ struct Metric {
 };
 
 class BedrockMetricPlugin : public BedrockPortPlugin {
-  public:
-    static map<string, function<BedrockMetricPlugin*(const SData& args)>> g_registeredMetricPluginList;
+public:
+    static map<string, function<BedrockMetricPlugin* (const SData& args)>> g_registeredMetricPluginList;
 
     explicit BedrockMetricPlugin(const SData& args, size_t maxQueueSize = 100000);
     virtual ~BedrockMetricPlugin();
@@ -46,7 +48,7 @@ class BedrockMetricPlugin : public BedrockPortPlugin {
     void stop();
     bool isStopping() const;
 
-  protected:
+protected:
     // For implementers: dequeue helpers to build network loop(s)
     bool tryDequeue(Metric& out);
     bool waitDequeue(Metric& out, uint64_t timeoutMs);
@@ -55,7 +57,7 @@ class BedrockMetricPlugin : public BedrockPortPlugin {
 
     const SData& _args;
 
-  private:
+private:
     mutable mutex _mutex;
     condition_variable _cv;
     deque<Metric> _queue;

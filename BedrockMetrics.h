@@ -3,14 +3,14 @@
 // Fans each observation out to all configured exporters. Shared ownership lets
 // observations already in flight finish safely while Bedrock shuts down.
 class BedrockMetricRouter {
-  public:
+public:
     // Add an exporter before the router is published globally.
     void addPlugin(const shared_ptr<BedrockMetricPlugin>& plugin);
 
     // Deliver one observation to every configured exporter.
     void record(const Metric& metric) const;
 
-  private:
+private:
     vector<shared_ptr<BedrockMetricPlugin>> _plugins;
 };
 
