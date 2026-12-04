@@ -3,6 +3,7 @@
 #include <BedrockServer.h>
 #include <libstuff/JSON/Utils.h>
 #include <libstuff/SQResult.h>
+#include <libstuff/SRandom.h>
 #include <sqlitecluster/SQLitePeer.h>
 #include <sqlitecluster/SQLiteUtils.h>
 
@@ -16,10 +17,19 @@ static constexpr int64_t REPEAT_REANCHOR_THRESHOLD_SECONDS = 4 * 60 * 60;
 // These top-level keys are Bedrock metadata, not caller-owned job data.
 static const set<string> IGNORED_BEDROCK_JOB_DATA_KEYS = {
     "_bedrockRerunIfDataChanged",
+    "_bedrockJobAttempt",
     "retryAfterCount",
     "originalNextRun",
     "_commitCounts",
 };
+
+static bool isJobMetadata(const string& key)
+{
+    const auto matchesKey = [&key](const string& metadataKey) {
+        return SIEquals(key, metadataKey);
+    };
+    return SIEquals(key, "mockRequest") || any_of(IGNORED_BEDROCK_JOB_DATA_KEYS.begin(), IGNORED_BEDROCK_JOB_DATA_KEYS.end(), matchesKey);
+}
 
 static void validateJobData(const string& data, const string& name = "Data")
 {
@@ -61,7 +71,9 @@ static string mergeRetryJobData(const string& currentData, const string& expecte
 
     current.erase("_bedrockRerunIfDataChanged");
     expected.erase("_bedrockRerunIfDataChanged");
+    expected.erase("_bedrockJobAttempt");
     worker.erase("_bedrockRerunIfDataChanged");
+    worker.erase("_bedrockJobAttempt");
 
     set<string> keys;
     for (const auto& member : JSON::ObjectValue(current)) {
@@ -87,11 +99,13 @@ static string mergeRetryJobData(const string& currentData, const string& expecte
     return merged.serialize();
 }
 
-static string preserveRerunIfDataChangedSQL(const string& newDataExpression)
+static string preservePrivateJobDataSQL(const string& newDataExpression)
 {
-    return "IIF(JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true', "
-           "JSON_SET(" + newDataExpression + ", '$._bedrockRerunIfDataChanged', JSON('true')), " +
-           newDataExpression + ")";
+    const string dataWithRerun = "IIF(JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true', "
+        "JSON_SET(" + newDataExpression + ", '$._bedrockRerunIfDataChanged', JSON('true')), " + newDataExpression + ")";
+    return "IIF(JSON_TYPE(data, '$._bedrockJobAttempt') = 'text', "
+           "JSON_SET(" + dataWithRerun + ", '$._bedrockJobAttempt', JSON_EXTRACT(data, '$._bedrockJobAttempt')), " +
+           dataWithRerun + ")";
 }
 
 // Job metadata keys are case-insensitive and must match in full, including embedded NULs.
@@ -109,13 +123,15 @@ static string findJobDataKey(const JSON::Value& data, const string& key)
     return key;
 }
 
-static string stripRerunIfDataChanged(const string& data)
+static string stripPrivateJobData(const string& data)
 {
-    const string key = "_bedrockRerunIfDataChanged";
+    const string attemptKey = "_bedrockJobAttempt";
+    const string rerunKey = "_bedrockRerunIfDataChanged";
     JSON::Value publicData = JSON::Value::parse(data);
     bool removed = false;
     for (auto member = publicData.objectBegin(); member != publicData.objectEnd();) {
-        if (member->first.size() == key.size() && SIEquals(member->first, key)) {
+        if ((member->first.size() == rerunKey.size() && SIEquals(member->first, rerunKey)) ||
+            (member->first.size() == attemptKey.size() && SIEquals(member->first, attemptKey))) {
             member = publicData.erase(member);
             removed = true;
         } else {
@@ -212,6 +228,7 @@ const set<string, STableComp> BedrockPlugin_Jobs::supportedRequestVerbs = {
     "CancelJob",
     "UpdateJob",
     "RetryJob",
+    "RetryJobWithDataPatch",
     "FinishJob",
     "FailJob",
     "DeleteJob",
@@ -421,7 +438,7 @@ bool BedrockJobsCommand::peek(SQLite& db)
         // Verify there is a job like this
         SQResult result;
         if (!db.read("SELECT created, jobID, state, name, nextRun, lastRun, repeat, "
-                     "JSON_REMOVE(data, '$._bedrockRerunIfDataChanged'), retryAfter, priority "
+                     "JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt'), retryAfter, priority "
                      "FROM jobs "
                      "WHERE jobID=" + SQ(request.calc64("jobID")) + ";",
                      result)) {
@@ -468,7 +485,7 @@ bool BedrockJobsCommand::peek(SQLite& db)
                 // Throw if data is not a valid JSON object, otherwise UPDATE query will fail.
                 if (SContains(job, "data")) {
                     validateJobData(job["data"]);
-                    job["data"] = stripRerunIfDataChanged(job["data"]);
+                    job["data"] = stripPrivateJobData(job["data"]);
                 }
 
                 // Validate retryAfter
@@ -538,7 +555,7 @@ bool BedrockJobsCommand::peek(SQLite& db)
                     SINFO("Unique flag was passed, checking existing job with name " << job["name"] << ", mocked? "
                           << (mockRequest ? "true" : "false"));
                     string operation = mockRequest ? "IS NOT" : "IS";
-                    if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged'), parentJobID, "
+                    if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt'), parentJobID, "
                                  "JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true' "
                                  "FROM jobs "
                                  "WHERE name = " + SQ(job["name"]) +
@@ -701,9 +718,9 @@ void BedrockJobsCommand::process(SQLite& db)
             // If unique flag was passed and the job exist in the DB, then we can finish the command without escalating to
             // leader.
 
-            // This marker is owned exclusively by Bedrock. Callers cannot create or overwrite it.
+            // These fields are owned exclusively by Bedrock. Callers cannot create or overwrite it.
             if (!job["data"].empty()) {
-                job["data"] = stripRerunIfDataChanged(job["data"]);
+                job["data"] = stripPrivateJobData(job["data"]);
             }
 
             // If this is a mock request, we insert that into the data.
@@ -730,7 +747,7 @@ void BedrockJobsCommand::process(SQLite& db)
                 SDEBUG("Unique flag was passed, checking existing job with name " << job["name"] << ", mocked? "
                        << (mockRequest ? "true" : "false"));
                 string operation = mockRequest ? "IS NOT" : "IS";
-                if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged'), "
+                if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt'), "
                              "JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true' "
                              "FROM jobs "
                              "WHERE name = " + SQ(job["name"]) +
@@ -940,6 +957,10 @@ void BedrockJobsCommand::process(SQLite& db)
         // works!
         SQResult result;
         const list<string> nameList = SParseList(request["name"]);
+        if (request.isSet("jobEntryDigestObjects")) {
+            BedrockPlugin::verifyAttributeSize(request, "jobEntryDigestObjects", 1, BedrockPlugin::MAX_SIZE_SMALL);
+        }
+        const list<string> digestObjects = SParseList(request["jobEntryDigestObjects"]);
         string safeNumResults = SQ(max(request.calc("numResults"), 1));
         mockRequest = mockRequest || request.isSet("getMockedJobs");
 
@@ -1093,7 +1114,7 @@ void BedrockJobsCommand::process(SQLite& db)
             job["jobID"] = result[c][0];
             job["name"] = result[c][1];
             job["data"] = db.read("SELECT JSON_REMOVE(" + SQ(result[c][2]) +
-                                  ", '$._bedrockRerunIfDataChanged');");
+                                  ", '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt');");
             job["retryAfter"] = result[c][4];
             job["created"] = result[c][5];
             job["repeat"] = result[c][6];
@@ -1105,7 +1126,7 @@ void BedrockJobsCommand::process(SQLite& db)
             if (parentJobID) {
                 // Has a parent job, add the parent data
                 job["parentJobID"] = SToStr(parentJobID);;
-                job["parentData"] = db.read("SELECT JSON_REMOVE(data, '$._bedrockRerunIfDataChanged') "
+                job["parentData"] = db.read("SELECT JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt') "
                                             "FROM jobs WHERE jobID = " + SQ(parentJobID) + ";");
             }
 
@@ -1118,7 +1139,7 @@ void BedrockJobsCommand::process(SQLite& db)
 
             // See if this job has any FINISHED/CANCELLED child jobs, indicating it is being resumed
             SQResult childJobs;
-            if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged'), state "
+            if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt'), state "
                          "FROM jobs "
                          "WHERE parentJobID != 0 "
                          "  AND parentJobID = " + SQ(result[c][0]) + " "
@@ -1146,12 +1167,37 @@ void BedrockJobsCommand::process(SQLite& db)
                 job["cancelledChildJobs"] = SComposeJSONArray(cancelledChildJobArray);
             }
 
-            const JSON::Value jobData = JSON::Value::parse(job["data"]);
+            const JSON::Value jobData = JSON::Value::parse(result[c][2]);
             if (SToInt(jobAttribute(jobData.getMemberWithDefault(findJobDataKey(jobData, "retryAfterCount")))) >= 10) {
                 // We will fail this job, don't return it.
                 continue;
             }
+            if (jobData.getBoolMemberWithDefault("_bedrockRerunIfDataChanged")) {
+                // A fresh attempt lets a checked write reject a worker that has already lost this job.
+                const string attempt = "attempt-" + SRandom::randStr(24);
+                if (!db.writeIdempotent("UPDATE jobs SET data = JSON_SET(data, '$._bedrockJobAttempt', " +
+                                        SQ(attempt) + ") WHERE jobID = " + SQ(job["jobID"]) + ";")) {
+                    STHROW("502 Failed to save job attempt");
+                }
+                job["jobAttempt"] = attempt;
+            }
             string jobResponse = SComposeJSONObject(job);
+            if (job.count("jobAttempt") && !digestObjects.empty()) {
+                // Give the worker digests for the exact entries it received, before any newer enqueue.
+                auto digests = JSON::Value::object({});
+                for (const auto& objectName : digestObjects) {
+                    const auto& entries = jobData.getMemberWithDefault(objectName);
+                    if (isJobMetadata(objectName) || !entries.isObject()) {
+                        continue;
+                    }
+                    auto objectDigests = JSON::Value::object({});
+                    for (const auto& [key, entry] : JSON::ConstObjectValue(entries)) {
+                        objectDigests[key] = SToHex(SHashSHA256(entry.serialize()));
+                    }
+                    digests[objectName] = move(objectDigests);
+                }
+                jobResponse.insert(1, "\"jobEntryDigests\":" + digests.serialize() + ",");
+            }
 
             // expectedData is the job's data as a string; workers send it back so we can tell if the data changed while
             // they ran. It can't be an object: clients parse and re-serialize the response, which can turn {} into [].
@@ -1284,9 +1330,9 @@ void BedrockJobsCommand::process(SQLite& db)
         const string& lastRun = result[0][2];
         mockRequest = result[0][3] == "1";
 
-        // Remove the internal marker from the request data. Restore it only if it is set on the stored job.
+        // Preserve current Bedrock metadata when the worker replaces its data.
         // Keep the stored mockRequest value too.
-        const string sanitizedRequestData = stripRerunIfDataChanged(request["data"]);
+        const string sanitizedRequestData = stripPrivateJobData(request["data"]);
         const string newData = mockRequest
             ? db.read("SELECT JSON_SET(" + SQ(sanitizedRequestData) + ", '$.mockRequest', JSON('true'));")
             : db.read("SELECT JSON_REMOVE(" + SQ(sanitizedRequestData) + ", '$.mockRequest');");
@@ -1312,7 +1358,7 @@ void BedrockJobsCommand::process(SQLite& db)
 
         // Update the data
         if (!db.writeIdempotent("UPDATE jobs "
-                                "SET data = " + preserveRerunIfDataChangedSQL(updatedDataSQL) +
+                                "SET data = " + preservePrivateJobDataSQL(updatedDataSQL) +
                                 (SToInt(request["shouldClearRepeat"]) ? ", repeat=''" :
                                  request["repeat"].size() ? ", repeat=" + SQ(SToUpper(request["repeat"])) : "") +
                                 (!newNextRun.empty() ? ", nextRun=" + newNextRun : "") +
@@ -1322,6 +1368,78 @@ void BedrockJobsCommand::process(SQLite& db)
             STHROW("502 Update failed");
         }
         return; // Successfully processed
+    }
+    // ----------------------------------------------------------------------
+    else if (SIEquals(requestVerb, "RetryJobWithDataPatch")) {
+        BedrockPlugin::verifyAttributeInt64(request, "jobID", 1);
+        BedrockPlugin::verifyAttributeSize(request, "jobAttempt", 1, BedrockPlugin::MAX_SIZE_SMALL);
+        if (request.content.size() > BedrockPlugin::MAX_SIZE_BLOB) {
+            STHROW("402 Job data patch is too large");
+        }
+        if (request.isSet("delay")) {
+            BedrockPlugin::verifyAttributeInt64(request, "delay", 1);
+        }
+        const int64_t delay = request.calc64("delay");
+        if (delay < 0) {
+            STHROW("402 Must specify a non-negative delay when retrying");
+        }
+        const string jobID = SQ(request.calc64("jobID"));
+        const string now = SQ(SCURRENT_TIMESTAMP_MS());
+        // Keep child-result cleanup on the standard retry path.
+        const string activeJob =
+            " WHERE jobID = " + jobID + " AND parentJobID = 0"
+            " AND (state = 'RUNNING' OR (state = 'RUNQUEUED' AND nextRun > " + now + "))"
+            " AND NOT EXISTS(SELECT 1 FROM jobs WHERE parentJobID != 0 AND parentJobID = " + jobID + ")";
+        SQResult result;
+        if (!db.read("SELECT data FROM jobs" + activeJob + ";", result)) {
+            STHROW("502 Failed to read running job");
+        }
+        if (result.empty()) {
+            STHROW("409 Job attempt changed");
+        }
+
+        JSON::Value currentData = JSON::Value::parse(result[0][0]);
+        const JSON::Value& savedData = currentData;
+        if (!savedData.getBoolMemberWithDefault("_bedrockRerunIfDataChanged") ||
+            savedData.getStringMemberWithDefault("_bedrockJobAttempt") != request["jobAttempt"]) {
+            STHROW("409 Job attempt changed");
+        }
+
+        try {
+            const auto removals = JSON::Value::parse(request.content);
+            if (!removals.isArray()) {
+                STHROW("402 Invalid job data patch");
+            }
+            for (const auto& removal : JSON::ConstArrayValue(removals)) {
+                if (!removal.isObject() || removal.size() != 3) {
+                    STHROW("402 Invalid job data patch");
+                }
+                const string& objectName = removal.getStringMemberWithDefault("object");
+                const string& entryKey = removal.getStringMemberWithDefault("key");
+                const string& expectedSHA256 = removal.getStringMemberWithDefault("expectedSHA256");
+                if (objectName.empty() || entryKey.empty() || isJobMetadata(objectName) || expectedSHA256.size() != 64) {
+                    STHROW("402 Invalid job data patch");
+                }
+
+                const auto& savedEntries = savedData.getMemberWithDefault(objectName);
+                if (!savedEntries.isObject() || !savedEntries.hasMember(entryKey) ||
+                    SToHex(SHashSHA256(savedEntries[entryKey].serialize())) != expectedSHA256) {
+                    STHROW("409 Job entry changed");
+                }
+                currentData[objectName].erase(entryKey);
+            }
+        } catch (const JSON::Error&) {
+            STHROW("402 Invalid job data patch");
+        }
+
+        // Requeue the current job so a later arrival or wake can still run.
+        currentData.erase("retryAfterCount");
+        const string nextRun = delay == 0 ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
+        if (!db.writeIdempotent("UPDATE jobs SET state = 'QUEUED', nextRun = " + nextRun +
+                                ", data = " + SQ(currentData.serialize()) + activeJob + ";")) {
+            STHROW("502 Failed to apply job data patch");
+        }
+        return;
     }
     // ----------------------------------------------------------------------
     else if (SIEquals(requestVerb, "RetryJob") || SIEquals(requestVerb, "FinishJob")) {
@@ -1452,7 +1570,7 @@ void BedrockJobsCommand::process(SQLite& db)
 
                 string dataExpression = "JSON_REMOVE(data, '$.retryAfterCount')";
                 if (!request["data"].empty()) {
-                    const string workerData = stripRerunIfDataChanged(request["data"]);
+                    const string workerData = stripPrivateJobData(request["data"]);
                     const JSON::Value parsedWorkerData = JSON::Value::parse(workerData);
                     const bool workerIsMocked = parsedWorkerData.hasMember(findJobDataKey(parsedWorkerData, "mockRequest"));
                     if (mockRequest != workerIsMocked) {
@@ -1494,7 +1612,7 @@ void BedrockJobsCommand::process(SQLite& db)
         auto data = request["data"];
         if (!data.empty()) {
             // Remove the internal marker from the worker data. Restore it only if it is set on the stored job.
-            data = stripRerunIfDataChanged(data);
+            data = stripPrivateJobData(data);
             // See if the new data says it's mocked.
             const JSON::Value newData = JSON::Value::parse(data);
             if (originalNextRun.empty()) {
@@ -1519,7 +1637,7 @@ void BedrockJobsCommand::process(SQLite& db)
             }
 
             // Update the data to the new value.
-            if (!db.writeIdempotent("UPDATE jobs SET data = " + preserveRerunIfDataChangedSQL(SQ(data)) +
+            if (!db.writeIdempotent("UPDATE jobs SET data = " + preservePrivateJobDataSQL(SQ(data)) +
                                     " WHERE jobID = " + SQ(jobID) + ";")) {
                 STHROW("502 Failed to update job data");
             }
@@ -1724,8 +1842,8 @@ void BedrockJobsCommand::process(SQLite& db)
         list<string> updateList;
         if (request.isSet("data")) {
             // Update public data while preserving Bedrock's private opt-in marker.
-            const string newData = stripRerunIfDataChanged(request["data"]);
-            updateList.push_back("data = " + preserveRerunIfDataChangedSQL(SQ(newData)));
+            const string newData = stripPrivateJobData(request["data"]);
+            updateList.push_back("data = " + preservePrivateJobDataSQL(SQ(newData)));
         }
 
         // Not repeating; just finish
