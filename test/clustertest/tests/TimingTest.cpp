@@ -1,20 +1,22 @@
 #include <libstuff/SData.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct TimingTest : tpunit::TestFixture {
+struct TimingTest : tpunit::TestFixture
+{
     TimingTest()
-        : tpunit::TestFixture("Timing", TEST(TimingTest::test)) { }
+        : tpunit::TestFixture("Timing", TEST(TimingTest::test))
+    {
+    }
 
     void test()
     {
         BedrockClusterTester tester;
         // Test write commands.
-        for (auto i : {0,1,2}) {
+        for (auto i : {0, 1, 2}) {
             BedrockTester& brtester = tester.getTester(i);
 
             // This just verifies that the dbupgrade table was created by TestPlugin.
             SData query("idcollision h");
-            query["writeConsistency"] = "ASYNC";
             query["value"] = "default";
             int retries = 3;
             SData result;
@@ -29,16 +31,20 @@ struct TimingTest : tpunit::TestFixture {
                     continue;
                 }
             }
+
             /* Uncomment for inspection.
-            for (const auto& row : result.nameValueMap) {
-                cout << "[TimingTest] " << row.first << ":" << row.second << endl;
-            }
-            cout << "[TimingTest] " << endl;
-            */
+             * for (const auto& row : result.nameValueMap) {
+             *  cout << "[TimingTest] " << row.first << ":" << row.second << endl;
+             * }
+             * cout << "[TimingTest] " << endl;
+             */
 
             uint64_t peekTime = SToUInt64(result["peekTime"]);
             uint64_t processTime = SToUInt64(result["processTime"]);
+            uint64_t commandThreadTime = SToUInt64(result["commandThreadTime"]);
             uint64_t totalTime = SToUInt64(result["totalTime"]);
+
+            ASSERT_GREATER_THAN(commandThreadTime, 0);
 
             // Leader should have peek and process times, followers only peek.
             if (i == 0) {
@@ -80,7 +86,7 @@ struct TimingTest : tpunit::TestFixture {
         }
 
         // Test read commands
-        for (auto i : {0,1,2}) {
+        for (auto i : {0, 1, 2}) {
             BedrockTester& brtester = tester.getTester(i);
 
             // This just verifies that the dbupgrade table was created by TestPlugin.
@@ -88,21 +94,23 @@ struct TimingTest : tpunit::TestFixture {
             query["query"] = "SELECT * FROM test;";
             auto results = brtester.executeWaitMultipleData({query});
             auto result = results[0];
+
             /* Uncomment for inspection.
-            for (const auto& row : result.nameValueMap) {
-                cout << "[TimingTest] " << row.first << ":" << row.second << endl;
-            }
-            cout << "[TimingTest.cpp]" << endl;
-            */
+             * for (const auto& row : result.nameValueMap) {
+             *  cout << "[TimingTest] " << row.first << ":" << row.second << endl;
+             * }
+             * cout << "[TimingTest.cpp]" << endl;
+             */
 
             uint64_t peekTime = SToUInt64(result["peekTime"]);
             uint64_t processTime = SToUInt64(result["processTime"]);
+            uint64_t commandThreadTime = SToUInt64(result["commandThreadTime"]);
             uint64_t totalTime = SToUInt64(result["totalTime"]);
 
+            ASSERT_GREATER_THAN(commandThreadTime, 0);
             ASSERT_GREATER_THAN(peekTime, 0);
             ASSERT_EQUAL(processTime, 0);
             ASSERT_LESS_THAN(peekTime + processTime, totalTime);
         }
     }
 } __TimingTest;
-

@@ -1,15 +1,27 @@
-
+#include <libstuff/JSON/Utils.h>
+#include <libstuff/JSON/Value.h>
 #include <libstuff/SData.h>
 #include <libstuff/SRandom.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct UpgradeTest : tpunit::TestFixture {
+struct UpgradeTest : tpunit::TestFixture
+{
     UpgradeTest()
-    : tpunit::TestFixture("Upgrade",
-                          TEST(UpgradeTest::mismatchedFollowerSendMultipleCommands)
-                         ) { }
+        : tpunit::TestFixture("Upgrade",
+                              TEST(UpgradeTest::mismatchedFollowerSendMultipleCommands)
+        )
+    {
+    }
 
-    void mismatchedFollowerSendMultipleCommands() {
+    // The explanation for what this test does is here:
+    // https://github.com/Expensify/Bedrock/pull/1293
+    //
+    // This test doesn't specifically exercise any existing code, it just gaurds against the reintroduction of an old bug
+    // where sending multiple commands on the same socket where the leader and follower are on different versions would cause
+    // the second command to hang.
+    // I'm not sure this test is worth keeping given the low likelihood of ever seeing this particular regression.
+    void mismatchedFollowerSendMultipleCommands()
+    {
         BedrockClusterTester tester;
 
         // Cluster is up, shut down follower 2.
@@ -20,16 +32,20 @@ struct UpgradeTest : tpunit::TestFixture {
 
         // Start it back up and let it go following.
         tester.startNode(2);
+
+        // Make sure the entire cluster is in the expected state.
         ASSERT_TRUE(tester.getTester(2).waitForState("FOLLOWING"));
+        ASSERT_TRUE(tester.getTester(1).waitForState("FOLLOWING"));
+        ASSERT_TRUE(tester.getTester(0).waitForState("LEADING"));
 
         // Get status info from leader and follower.
         SData status("Status");
         auto results = tester.getTester(0).executeWaitMultipleData({status}, 1, false, true);
-        string leaderVersion = SParseJSONObject(results[0].content)["version"];
-        string leaderState = SParseJSONObject(results[0].content)["state"];
+        string leaderVersion = JSON::Utils::toSTable(JSON::Value::parse(results[0].content))["version"];
+        string leaderState = JSON::Value::parse(results[0].content)["state"].getString();
         results = tester.getTester(2).executeWaitMultipleData({status}, 1, false, true);
-        string followerVersion = SParseJSONObject(results[0].content)["version"];
-        string followerState = SParseJSONObject(results[0].content)["state"];
+        string followerVersion = JSON::Utils::toSTable(JSON::Value::parse(results[0].content))["version"];
+        string followerState = JSON::Value::parse(results[0].content)["state"].getString();
 
         // Verify it's what we expect.
         ASSERT_EQUAL(leaderState, "LEADING");
@@ -45,5 +61,4 @@ struct UpgradeTest : tpunit::TestFixture {
         ASSERT_EQUAL(results[0].methodLine, "200 OK");
         ASSERT_EQUAL(results[1].methodLine, "200 OK");
     }
-
 } __UpgradeTest;

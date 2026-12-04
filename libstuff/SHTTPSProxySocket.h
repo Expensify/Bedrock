@@ -1,10 +1,15 @@
+#pragma once
+
 #include "libstuff/SFastBuffer.h"
 #include <libstuff/STCPManager.h>
 
 class SHTTPSProxySocket : public STCPManager::Socket {
-  public:
-    // Implement all the same constructors as the base class.
-    SHTTPSProxySocket(const string& proxyAddress, const string& host);
+public:
+    // Establishes a plaintext CONNECT tunnel before starting TLS to the target host.
+    SHTTPSProxySocket(const string& proxyAddress, const string& host, const string& requestID);
+
+    // `connection` cannot be null.
+    SHTTPSProxySocket(const string& proxyAddress, shared_ptr<const STCPManager::MTLSConnection> connection, const string& requestID);
     SHTTPSProxySocket(SHTTPSProxySocket&& from);
 
     ~SHTTPSProxySocket();
@@ -14,7 +19,11 @@ class SHTTPSProxySocket : public STCPManager::Socket {
     virtual bool send(const string& buffer, size_t* bytesSentCount = nullptr) override;
     virtual bool recv() override;
 
-    private:
+    // True once the proxy has accepted the CONNECT and the tunnel to the target host is open. Until then, nothing has
+    // been sent to the target host.
+    bool tunnelEstablished() const;
+
+private:
 
     // These should contain the address and port, i.e.:
     // www.proxy.com:443
@@ -22,6 +31,7 @@ class SHTTPSProxySocket : public STCPManager::Socket {
     // 127.0.0.1:443
     string proxyAddress;
     string hostname;
+    string requestID;
 
     // Before we can send real HTTPS data, we need to establish the connecton to the proxy.
     bool proxyNegotiationComplete = false;

@@ -1,8 +1,8 @@
-#include <libstuff/libstuff.h>
 #include "BedrockCore.h"
+#include "BedrockMetrics.h"
 #include "BedrockPlugin.h"
 #include "BedrockServer.h"
-#include "BedrockMetrics.h"
+#include <libstuff/libstuff.h>
 
 namespace {
 void recordCommandTimeout(const unique_ptr<BedrockCommand>& command)
@@ -16,33 +16,37 @@ void recordCommandTimeout(const unique_ptr<BedrockCommand>& command)
 }
 }
 
-BedrockCore::BedrockCore(SQLite& db, const BedrockServer& server) :
-SQLiteCore(db),
-_server(server)
-{ }
+BedrockCore::BedrockCore(SQLite& db, const BedrockServer& server) : SQLiteCore(db), _server(server)
+{
+}
 
 // RAII-style mechanism for automatically setting and unsetting query rewriting
 class AutoScopeRewrite {
-  public:
-    AutoScopeRewrite(bool enable, SQLite& db, bool (*handler)(int, const char*, string&)) : _enable(enable), _db(db), _handler(handler) {
+public:
+    AutoScopeRewrite(bool enable, SQLite& db, bool(*handler)(int, const char*, string&)) : _enable(enable), _db(db), _handler(handler)
+    {
         if (_enable) {
             _db.setRewriteHandler(_handler);
             _db.enableRewrite(true);
         }
     }
-    ~AutoScopeRewrite() {
+
+    ~AutoScopeRewrite()
+    {
         if (_enable) {
             _db.setRewriteHandler(nullptr);
             _db.enableRewrite(false);
         }
     }
-  private:
+
+private:
     bool _enable;
     SQLite& _db;
     bool (*_handler)(int, const char*, string&);
 };
 
-uint64_t BedrockCore::_getRemainingTime(const unique_ptr<BedrockCommand>& command, bool isProcessing) {
+chrono::microseconds BedrockCore::getRemainingTime(const unique_ptr<BedrockCommand>& command, bool isProcessing)
+{
     int64_t timeout = command->timeout();
     int64_t now = STimeNow();
 
@@ -57,18 +61,24 @@ uint64_t BedrockCore::_getRemainingTime(const unique_ptr<BedrockCommand>& comman
 
     // Already expired.
     if (adjustedTimeout <= 0 || (isProcessing && processTimeout <= 0)) {
-        SALERT("Command " << command->request.methodLine << " timed out.");
+        // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
+        if (command->shouldSuppressTimeoutWarnings()) {
+            SWARN("Command " << command->request.methodLine << " timed out.");
+        } else {
+            SALERT("Command " << command->request.methodLine << " timed out.");
+        }
         recordCommandTimeout(command);
         STHROW("555 Timeout");
     }
 
     // Both of these are positive, return the lowest remaining.
-    return isProcessing ? min(processTimeout, adjustedTimeout) : adjustedTimeout;
+    return chrono::microseconds(isProcessing ? min(processTimeout, adjustedTimeout) : adjustedTimeout);
 }
 
-bool BedrockCore::isTimedOut(unique_ptr<BedrockCommand>& command, SQLite* db, const BedrockServer* server) {
+bool BedrockCore::isTimedOut(unique_ptr<BedrockCommand>& command, SQLite* db, const BedrockServer* server)
+{
     try {
-        _getRemainingTime(command, false);
+        getRemainingTime(command, false);
     } catch (const SException& e) {
         // Yep, timed out.
         _handleCommandException(command, e, db, server);
@@ -78,7 +88,17 @@ bool BedrockCore::isTimedOut(unique_ptr<BedrockCommand>& command, SQLite* db, co
     return false;
 }
 
-void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlockingCommitThread) {
+void BedrockCore::_throwIfAborted(const unique_ptr<BedrockCommand>& command)
+{
+    // A command with no socket has nobody awaiting a reply (it's fire-and-forget, escalated, or internally
+    // generated), so there's no connection to drop and it must never be abandoned.
+    if (command->socket && command->shouldAbort.load()) {
+        STHROW("556 Aborted");
+    }
+}
+
+void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlockingCommitThread)
+{
     AutoTimer timer(command, isBlockingCommitThread ? BedrockCommand::BLOCKING_PREPEEK : BedrockCommand::PREPEEK);
 
     // Convenience references to commonly used properties.
@@ -88,9 +108,10 @@ void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlo
 
     try {
         try {
-            SDEBUG("prePeeking at '" << request.methodLine << "' with priority: " << command->priority);
+            SDEBUG("prePeeking at '" << request.methodLine << "'");
+            _throwIfAborted(command);
             command->prePeekCount++;
-            _db.setTimeout(_getRemainingTime(command, false));
+            _db.setTimeout(getRemainingTime(command, false));
             _db.setAbortRef(command->shouldAbort);
 
             // Make sure no writes happen while in prePeek command
@@ -101,6 +122,7 @@ void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlo
             command->_inDBReadOperation = true;
             command->prePeek(_db);
             command->_inDBReadOperation = false;
+            _throwIfAborted(command);
             SDEBUG("Plugin '" << command->getName() << "' prePeeked command '" << request.methodLine << "'");
 
             if (!content.empty()) {
@@ -131,7 +153,6 @@ void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlo
         command->response.methodLine = "500 Unhandled Exception";
         command->complete = true;
         command->_inDBReadOperation = false;
-
     }
     _db.clearTimeout();
     _db.clearAbortRef();
@@ -140,8 +161,8 @@ void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlo
     _db.setQueryOnly(false);
 }
 
-BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command, bool exclusive) {
-
+BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command, bool exclusive)
+{
     // Convenience references to commonly used properties.
     const SData& request = command->request;
     SData& response = command->response;
@@ -150,17 +171,20 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
     // We catch any exception and handle in `_handleCommandException`.
     RESULT returnValue = RESULT::COMPLETE;
     try {
-        SDEBUG("Peeking at '" << request.methodLine << "' with priority: " << command->priority);
+        SDEBUG("Peeking at '" << request.methodLine << "'");
+        _throwIfAborted(command);
         command->peekCount++;
-        _db.setTimeout(_getRemainingTime(command, false));
+        _db.setTimeout(getRemainingTime(command, false));
         _db.setAbortRef(command->shouldAbort);
 
         try {
             if (!_db.beginTransaction(exclusive ? SQLite::TRANSACTION_TYPE::EXCLUSIVE : SQLite::TRANSACTION_TYPE::SHARED)) {
                 STHROW("501 Failed to begin " + (exclusive ? "exclusive"s : "shared"s) + " transaction");
             }
-            if (exclusive && command->writeConsistency != SQLiteNode::QUORUM) {
-                decreaseCommandTimeout(command, BedrockCommand::DEFAULT_BLOCKING_TRANSACTION_COMMIT_LOCK_TIMEOUT);
+
+            if (exclusive) {
+                decreaseCommandTimeout(command, command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
+                                                                       : BedrockCommand::DEFAULT_PROCESS_TIMEOUT);
             }
 
             // We start the timer here to avoid including the time spent acquiring the lock _sharedData.commitLock
@@ -174,6 +198,7 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
             command->_inDBReadOperation = true;
             bool completed = command->peek(_db);
             command->_inDBReadOperation = false;
+            _throwIfAborted(command);
             SDEBUG("Plugin '" << command->getName() << "' peeked command '" << request.methodLine << "'");
 
             if (!completed) {
@@ -183,12 +208,11 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
                 _db.setQueryOnly(false);
                 return RESULT::SHOULD_PROCESS;
             }
-
         } catch (const SQLite::timeout_error& e) {
             recordCommandTimeout(command);
             // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
             if (!command->shouldSuppressTimeoutWarnings()) {
-                SALERT("Command " << command->request.methodLine << " timed out after " << e.time()/1000 << "ms.");
+                SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
             }
             command->_inDBReadOperation = false;
             STHROW("555 Timeout peeking command");
@@ -228,7 +252,7 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
     command->complete = returnValue == RESULT::COMPLETE;
 
     // Back out of the current transaction, it doesn't need to do anything.
-    _db.rollback();
+    _db.rollback(command->getMethodName());
     _db.clearTimeout();
     _db.clearAbortRef();
 
@@ -239,7 +263,8 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
     return returnValue;
 }
 
-BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& command, bool exclusive) {
+BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& command, bool exclusive)
+{
     // Convenience references to commonly used properties.
     const SData& request = command->request;
     SData& response = command->response;
@@ -249,8 +274,9 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
     bool needsCommit = false;
     try {
         SDEBUG("Processing '" << request.methodLine << "'");
+        _throwIfAborted(command);
         command->processCount++;
-        _db.setTimeout(_getRemainingTime(command, true));
+        _db.setTimeout(getRemainingTime(command, true));
         _db.setAbortRef(command->shouldAbort);
         if (!_db.insideTransaction()) {
             // If a transaction was already begun in `peek`, then this won't run. We call it here to support the case where
@@ -259,8 +285,10 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
             if (!_db.beginTransaction(exclusive ? SQLite::TRANSACTION_TYPE::EXCLUSIVE : SQLite::TRANSACTION_TYPE::SHARED)) {
                 STHROW("501 Failed to begin " + (exclusive ? "exclusive"s : "shared"s) + " transaction");
             }
-            if (exclusive && command->writeConsistency != SQLiteNode::QUORUM) {
-                decreaseCommandTimeout(command, BedrockCommand::DEFAULT_BLOCKING_TRANSACTION_COMMIT_LOCK_TIMEOUT);
+
+            if (exclusive) {
+                decreaseCommandTimeout(command, command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
+                                                                       : BedrockCommand::DEFAULT_PROCESS_TIMEOUT);
             }
         }
 
@@ -280,11 +308,12 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
                 command->_inDBWriteOperation = true;
                 command->process(_db);
                 command->_inDBWriteOperation = false;
+                _throwIfAborted(command);
                 SDEBUG("Plugin '" << command->getName() << "' processed command '" << request.methodLine << "'");
             } catch (const SQLite::timeout_error& e) {
                 recordCommandTimeout(command);
                 if (!command->shouldSuppressTimeoutWarnings()) {
-                    SALERT("Command " << command->request.methodLine << " timed out after " << e.time()/1000 << "ms.");
+                    SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
                 }
                 STHROW("555 Timeout processing command");
             }
@@ -292,7 +321,7 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
 
         // If we have no uncommitted query, just rollback the empty transaction. Otherwise, we need to commit.
         if (_db.getUncommittedQuery().empty() && !command->shouldCommitEmptyTransactions()) {
-            _db.rollback();
+            _db.rollback(command->getMethodName());
         } else {
             needsCommit = true;
         }
@@ -318,19 +347,31 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
         }
     } catch (const SException& e) {
         _handleCommandException(command, e, &_db, &_server);
-        _db.rollback();
+        _db.rollback(command->getMethodName());
         needsCommit = false;
         command->_inDBWriteOperation = false;
     } catch (const SQLite::constraint_error& e) {
-        SWARN("Unique Constraints Violation, command: " << request.methodLine);
+        // For whitelisted commands, include the client-reported origin (e.g. '/api.php',
+        // '/partners/mailgun/api.php') so log alerting can group these violations into separate issues per
+        // entry point.
+        static const set<string> commandsLoggingOrigin = {"TrackExpense"};
+        string originSuffix;
+        if (commandsLoggingOrigin.count(command->getMethodName())) {
+            const string& requestOrigin = request["requestOrigin"];
+            originSuffix = ", origin: " + (requestOrigin.empty() ? "unknown"s : requestOrigin);
+        }
+        SWARN("Constraint Violation, command: " << request.methodLine << originSuffix
+              << ", extended result code: " << e.getExtendedResultCode() << ", error: " << e.getMessage());
+
+        // Callers match this exact response for constraint errors, regardless of the constraint type.
         command->response.methodLine = "400 Unique Constraints Violation";
-        _db.rollback();
+        _db.rollback(command->getMethodName());
         needsCommit = false;
         command->_inDBWriteOperation = false;
-    } catch(...) {
+    } catch (...) {
         SALERT("Unhandled exception typename: " << SGetCurrentExceptionName() << ", command: " << request.methodLine);
         command->response.methodLine = "500 Unhandled Exception";
-        _db.rollback();
+        _db.rollback(command->getMethodName());
         needsCommit = false;
         command->_inDBWriteOperation = false;
     }
@@ -348,7 +389,8 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
     return needsCommit ? RESULT::NEEDS_COMMIT : RESULT::NO_COMMIT_REQUIRED;
 }
 
-void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool isBlockingCommitThread) {
+void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool isBlockingCommitThread)
+{
     AutoTimer timer(command, isBlockingCommitThread ? BedrockCommand::BLOCKING_POSTPROCESS : BedrockCommand::POSTPROCESS);
 
     // Convenience references to commonly used properties.
@@ -359,9 +401,10 @@ void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool i
     // We catch any exception and handle in `_handleCommandException`.
     try {
         try {
-            SDEBUG("postProcessing at '" << request.methodLine << "' with priority: " << command->priority);
+            SDEBUG("postProcessing at '" << request.methodLine << "'");
+            _throwIfAborted(command);
             command->postProcessCount++;
-            _db.setTimeout(_getRemainingTime(command, false));
+            _db.setTimeout(getRemainingTime(command, false));
             _db.setAbortRef(command->shouldAbort);
 
             // Make sure no writes happen while in postProcess command
@@ -371,10 +414,11 @@ void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool i
             command->_inDBReadOperation = true;
             command->postProcess(_db);
             command->_inDBReadOperation = false;
+            _throwIfAborted(command);
             SDEBUG("Plugin '" << command->getName() << "' postProcess command '" << request.methodLine << "'");
 
             // Success. If a command has set "content", encode it in the response.
-            SINFO("Responding '" << response.methodLine << "' to read-only '" << request.methodLine << "'.");
+            SDEBUG("Responding '" << response.methodLine << "' to read-only '" << request.methodLine << "'.");
             if (!content.empty()) {
                 // Make sure we're not overwriting anything different.
                 string newContent = SComposeJSONObject(content);
@@ -389,7 +433,7 @@ void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool i
             recordCommandTimeout(command);
             // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
             if (!command->shouldSuppressTimeoutWarnings()) {
-                SALERT("Command " << command->request.methodLine << " timed out after " << e.time()/1000 << "ms.");
+                SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
             }
             command->_inDBReadOperation = false;
             STHROW("555 Timeout postProcessing command");
@@ -412,7 +456,8 @@ void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool i
     _db.setQueryOnly(false);
 }
 
-void BedrockCore::_handleCommandException(unique_ptr<BedrockCommand>& command, const SException& e, SQLite* db, const BedrockServer* server) {
+void BedrockCore::_handleCommandException(unique_ptr<BedrockCommand>& command, const SException& e, SQLite* db, const BedrockServer* server)
+{
     string msg = "Error processing command '" + command->request.methodLine + "' (" + e.what() + "), ignoring.";
     if (!e.body.empty()) {
         msg = msg + " Request body: " + e.body;
@@ -453,11 +498,11 @@ void BedrockCore::_handleCommandException(unique_ptr<BedrockCommand>& command, c
 
 void BedrockCore::decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, uint64_t timeoutMS)
 {
-    const uint64_t remainingTimeUS = _getRemainingTime(command, false);
-    if ((timeoutMS * 1000ull) < remainingTimeUS) {
+    const auto remainingTimeUS = getRemainingTime(command, false);
+    if (chrono::microseconds(timeoutMS * 1000ull) < remainingTimeUS) {
         command->setTimeout(timeoutMS);
-        const int64_t newRemainingTimeUS = _getRemainingTime(command, false);
+        const auto newRemainingTimeUS = getRemainingTime(command, false);
         _db.setTimeout(newRemainingTimeUS);
-        SINFO("Decreased command timeout from " << STIMESTAMP(STimeNow() + remainingTimeUS) << " to " << STIMESTAMP(STimeNow() + newRemainingTimeUS));
+        SINFO("Decreased command timeout from " << STIMESTAMP(STimeNow() + remainingTimeUS.count()) << " to " << STIMESTAMP(STimeNow() + newRemainingTimeUS.count()));
     }
 }

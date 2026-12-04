@@ -3,15 +3,17 @@
 
 // Represents a single peer in the database cluster
 class SQLitePeer {
-  public:
+public:
     // Possible responses from a peer.
-    enum class Response {
+    enum class Response
+    {
         NONE,
         APPROVE,
         DENY
     };
 
-    enum class PeerPostPollStatus {
+    enum class PeerPostPollStatus
+    {
         OK,
         JUST_CONNECTED,
         SOCKET_ERROR,
@@ -21,8 +23,8 @@ class SQLitePeer {
     // Get a string name for a Response object.
     static string responseName(Response response);
 
-    // Atomically get commit and hash.
-    void getCommit(uint64_t& count, string& hashString) const;
+    // Atomically get the highest (including blanks) commit ID and the nonblank agreement identity.
+    void getCommit(uint64_t& count, string& hashString, uint64_t& hashID) const;
 
     // Gets an STable representation of this peer's current state in order to display status info.
     STable getData() const;
@@ -42,7 +44,7 @@ class SQLitePeer {
     void reset();
 
     // Pops a message off the *front* of the receive buffer and returns it.
-    // If there are no messages, throws `std::out_of_range`.
+    // If there are no messages, throws `out_of_range`.
     SData popMessage();
 
     // NOTE: If this returns PeerPostPollStatus::SOCKET_CLOSED then the caller must call `reset` on this peer.
@@ -52,8 +54,8 @@ class SQLitePeer {
     // Send a message to this peer. Thread-safe.
     void sendMessage(const SData& message);
 
-    // Atomically set commit and hash.
-    void setCommit(uint64_t count, const string& hashString);
+    // Pass count as hashID when no separate hash ID is available.
+    void setCommit(uint64_t count, const string& hashString, uint64_t hashID);
 
     // Sets the socket to the new socket, but will fail if the socket is already set unless onlyIfNull is false.
     // returns whether or not the socket was actually set.
@@ -77,10 +79,14 @@ class SQLitePeer {
     const uint64_t id;
     const string name;
     const STable params;
-    const bool permaFollower;
+    atomic<bool> permaFollower;
 
     // An address on which this peer can accept commands. (a.k.a. "private command port")
     atomic<string> commandAddress;
+
+    // Set from the `CommandPortBlocked` header on LOGIN and STATE messages from this peer. We don't forward commands to
+    // peers that have their command port blocked.
+    atomic<bool> commandPortBlocked;
     atomic<uint64_t> latency;
     atomic<bool> loggedIn;
     atomic<uint64_t> nextReconnect;
@@ -88,19 +94,19 @@ class SQLitePeer {
     atomic<SQLiteNodeState> state;
     atomic<Response> standupResponse;
     atomic<bool> subscribed;
-    atomic<Response> transactionResponse;
     atomic<string> version;
     atomic<uint64_t> lastPingTime;
 
     // Set to true when this peer is known to be unusable, I.e., when it has a database that is forked from us.
     atomic<bool> forked;
 
-  private:
+private:
     // For initializing the permafollower value from the params list.
     static bool isPermafollower(const STable& params);
 
-    // The hash corresponding to commitCount.
-    atomic<string> hash;
+    // The latest nonblank commit's identity, protected by peerMutex.
+    uint64_t hashCommitID = 0;
+    string hash;
 
     // Mutex for locking around non-atomic member access (for set/getCommit, accessing socket, etc).
     mutable recursive_mutex peerMutex;

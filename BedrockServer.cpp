@@ -1,5 +1,6 @@
 // Manages connections to a single instance of the bedrock server.
 #include "BedrockServer.h"
+#include "BedrockCommand.h"
 #include "sqlitecluster/SQLiteNode.h"
 
 #include <arpa/inet.h>
@@ -7,25 +8,26 @@
 #include <csignal>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <sys/resource.h>
 #include <sys/time.h>
 
 #include <bedrockVersion.h>
 #include <BedrockCore.h>
+#include <BedrockMetrics.h>
 #include <BedrockPlugin.h>
 #include <libstuff/libstuff.h>
 #include <libstuff/SRandom.h>
 #include <libstuff/AutoTimer.h>
-#include <PageLockGuard.h>
+#include <libstuff/SThread.h>
+#include <ConflictLockGuard.h>
 #include <sqlitecluster/SQLitePeer.h>
-#include "BedrockMetrics.h"
 
-set<string>BedrockServer::_blacklistedParallelCommands;
-shared_timed_mutex BedrockServer::_blacklistedParallelCommandMutex;
 thread_local atomic<SQLiteNodeState> BedrockServer::_nodeStateSnapshot = SQLiteNodeState::UNKNOWN;
 
 // Temporary object we're using to log typical timing for various stages of shutting down.
-struct {
+struct
+{
     chrono::time_point<chrono::steady_clock> shutdownStart{chrono::steady_clock::now()};
     chrono::time_point<chrono::steady_clock> safeNodeState{chrono::steady_clock::now()};
     chrono::time_point<chrono::steady_clock> commandsComplete{chrono::steady_clock::now()};
@@ -38,7 +40,7 @@ void BedrockServer::syncWrapper()
     SInitialize(_syncThreadName);
     isSyncThread = true;
 
-    while(true) {
+    while (true) {
         // If the server's set to be detached, we wait until that flag is unset, and then start the sync thread.
         if (_detach) {
             // If we're set detached, we assume we'll be re-attached eventually, and then be `RUNNING`.
@@ -75,8 +77,9 @@ void BedrockServer::syncWrapper()
     SINFO("Exiting syncWrapper");
 }
 
-shared_ptr<SQLitePool> BedrockServer::getDBPool() {
-    return _dbPool;
+shared_ptr<SQLitePool> BedrockServer::getDBPool()
+{
+    return atomic_load(&_dbPool);
 }
 
 void BedrockServer::recordMetric(const Metric& metric)
@@ -111,22 +114,53 @@ void BedrockServer::sync()
 
     // We use fewer FDs on test machines that have other resource restrictions in place.
 
+    SQLite::journalZstdDictionaryID = args.calc("-journalZstdDictionaryID");
+    if (args.isSet("-journalDeleterBatchSize")) {
+        const int64_t journalDeleterBatchSize = args.calc64("-journalDeleterBatchSize");
+        if (journalDeleterBatchSize >= 0) {
+            BedrockJournalDeleter::deleterBatchSize = journalDeleterBatchSize;
+        } else {
+            SWARN("Ignoring -journalDeleterBatchSize '" << args["-journalDeleterBatchSize"] << "', it can't be negative.");
+        }
+    }
+    vector<function<void()>> callbacks;
+    for (const auto& plugin : plugins) {
+        if (plugin.second->afterCommitCallback) {
+            callbacks.emplace_back(plugin.second->afterCommitCallback);
+        }
+    }
+    callbacks.emplace_back([this]() {
+        _journalDeleter.wake();
+    });
+    auto dbPoolDestroyed = make_shared<promise<void>>();
+    auto dbPoolDestructionComplete = dbPoolDestroyed->get_future();
     SINFO("Setting dbPool size to: " << _dbPoolSize);
-    _dbPool = make_shared<SQLitePool>(_dbPoolSize, args["-db"], args.calc("-cacheSize"), args.calc("-maxJournalSize"), journalTables, mmapSizeGB, args.isSet("-newDBsUseHctree"), args["-checkpointMode"]);
-    SQLite& db = _dbPool->getBase();
+    atomic_store(&_dbPool, shared_ptr<SQLitePool>(
+        new SQLitePool(_dbPoolSize, args["-db"], args.calc("-cacheSize"), args.calc("-maxJournalSize"), journalTables, mmapSizeGB, args.isSet("-newDBsUseHctree"), args["-checkpointMode"], callbacks),
+        [dbPoolDestroyed](SQLitePool* pool) {
+        delete pool;
+        dbPoolDestroyed->set_value();
+        }));
+    SQLite& db = getDBPool()->getBase();
+    _journalDeleter.start();
 
-    // Initialize the command processor.
-    BedrockCore core(db, *this);
+    // Allow plugins to read from the DB at startup.
+    for (auto plugin : plugins) {
+        plugin.second->initializeFromDB(db);
+    }
 
     // And the sync node.
     uint64_t firstTimeout = STIME_US_PER_M * 2 + SRandom::rand64() % STIME_US_PER_S * 30;
 
     // Initialize the shared pointer to our sync node object.
-    atomic_store(&_syncNode, make_shared<SQLiteNode>(*this, _dbPool, args["-nodeName"], args["-nodeHost"],
-                                                            args["-peerList"], args.calc("-priority"), firstTimeout,
-                                                            _version, args["-commandPortPrivate"]));
+    atomic_store(&_syncNode, make_shared<SQLiteNode>(*this, getDBPool(), args["-nodeName"], args["-nodeHost"],
+                                                            args["-peerList"], _configuredPriority, _maxOutstandingWALFrames,
+                                                            firstTimeout, _version, args["-commandPortPrivate"]));
+    _syncNode->registerMessageHandler("CRASH_COMMAND", [this](const SData& message) {
+        _handleCrashCommand(message);
+    });
 
-    _clusterMessenger = make_shared<SQLiteClusterMessenger>(_syncNode);
+    atomic_store(&_clusterMessenger, make_shared<SQLiteClusterMessenger>(_syncNode));
 
     // The node is now coming up, and should eventually end up in a `LEADING` or `FOLLOWING` state. We can start adding
     // our worker threads now. We don't wait until the node is `LEADING` or `FOLLOWING`, as it's state can change while
@@ -137,22 +171,37 @@ void BedrockServer::sync()
         workerThreadList.emplace_back(&BedrockServer::worker, this, threadId);
     }
 
-    // Now we jump into our main command processing loop.
+    // Now we jump into our main loop.
     uint64_t nextActivity = STimeNow();
-    unique_ptr<BedrockCommand> command(nullptr);
-    bool committingCommand = false;
+
+    // The upgrade command finishes asynchronously, so the sync loop finds out how it went here, from the command's
+    // destructor. `upgradeCommand` is only dereferenced inside this callback, which runs while the command is still
+    // alive. `~BedrockCommand` can run on a worker thread, so the flag it clears is atomic.
+    BedrockCommand* upgradeCommand = nullptr;
+    atomic<bool> upgradeCommandRunning(false);
+    function<void()> upgradeCommandFinished = [&]() {
+        if (upgradeCommand->complete && upgradeCommand->response.methodLine == "200 OK") {
+            _upgradeCompleted = true;
+            SINFO("UpgradeDB succeeded, done.");
+            _notifyDone.push(true);
+        } else {
+            SINFO("UpgradeDB failed, trying again.");
+        }
+        upgradeCommandRunning = false;
+    };
 
     // Timer for S_poll performance logging. Created outside the loop because it's cumulative.
     AutoTimer pollTimer("sync thread poll");
     AutoTimer postPollTimer("sync thread PostPoll");
-    AutoTimer escalateLoopTimer("sync thread escalate loop");
 
-    do {
-        // Make sure the existing command prefix is still valid since they're reset when SAUTOPREFIX goes out of scope.
-        if (command) {
-            SAUTOPREFIX(command->request);
-        }
+    // Set the function that will be called if this thread's signal handler catches an unrecoverable error, like a
+    // segfault.
+    SSetSignalHandlerDieFunc([]() {
+        return "Crashing in sync thread.";
+    });
 
+    do
+    {
         // If there were commands waiting on our commit count to come up-to-date, we'll move them back to the main
         // command queue here. There's no place in particular that's best to do this, so we do it at the top of this
         // main loop, as that prevents it from ever getting skipped in the event that we `continue` early from a loop
@@ -165,10 +214,10 @@ void BedrockServer::sync()
             // First, see if anything has timed out, and move that back to the main queue.
             if (_futureCommitCommandTimeouts.size()) {
                 uint64_t now = STimeNow();
-                auto it =  _futureCommitCommandTimeouts.begin();
+                auto it = _futureCommitCommandTimeouts.begin();
                 while (it != _futureCommitCommandTimeouts.end() && it->first < now) {
                     // Find commands depending on this commit.
-                    auto itPair =  _futureCommitCommands.equal_range(it->second);
+                    auto itPair = _futureCommitCommands.equal_range(it->second);
                     for (auto cmdIt = itPair.first; cmdIt != itPair.second; cmdIt++) {
                         // Check for one with this timeout.
                         if (cmdIt->second->timeout() == it->first) {
@@ -180,7 +229,7 @@ void BedrockServer::sync()
                             _commandQueue.push(move(cmdIt->second));
 
                             // And delete it, it's gone.
-                             _futureCommitCommands.erase(cmdIt);
+                            _futureCommitCommands.erase(cmdIt);
 
                             // Done.
                             break;
@@ -210,7 +259,7 @@ void BedrockServer::sync()
                     auto itPair = _futureCommitCommandTimeouts.equal_range(commandTimeout);
                     for (auto timeoutIt = itPair.first; timeoutIt != itPair.second; timeoutIt++) {
                         if (timeoutIt->second == it->first) {
-                             _futureCommitCommandTimeouts.erase(timeoutIt);
+                            _futureCommitCommandTimeouts.erase(timeoutIt);
                             break;
                         }
                     }
@@ -244,9 +293,6 @@ void BedrockServer::sync()
         _notifyDoneSync.prePoll(fdm);
         _syncNode->prePoll(fdm);
 
-        // Add our command queues to our fd_map.
-        _syncNodeQueuedCommands.prePoll(fdm);
-
         // Wait for activity on any of those FDs, up to a timeout.
         const uint64_t now = STimeNow();
         {
@@ -278,25 +324,13 @@ void BedrockServer::sync()
             // Process any activity in our plugins.
             AutoTimerTime postPollTime(postPollTimer);
             _syncNode->postPoll(fdm, nextActivity);
-            _syncNodeQueuedCommands.postPoll(fdm);
             _notifyDoneSync.postPoll(fdm);
-        }
-
-        if(command && committingCommand) {
-            void (*onPrepareHandler)(SQLite& db, int64_t tableID) = nullptr;
-            bool enabled = command->shouldEnableOnPrepareNotification(db, &onPrepareHandler);
-            if (enabled) {
-                _syncNode->onPrepareHandlerEnabled = enabled;
-                _syncNode->onPrepareHandler = onPrepareHandler;
-            }
-        } else {
-            _syncNode->onPrepareHandlerEnabled = false;
-            _syncNode->onPrepareHandler = nullptr;
         }
 
         // Ok, let the sync node update for as many iterations as it requires. We'll update the replication
         // state when it's finished.
-        while (_syncNode->update()) {}
+        while (_syncNode->update()) {
+        }
         _leaderVersion.store(_syncNode->getLeaderVersion());
 
         // If we're not leading, move any commands from the blocking queue back to the main queue.
@@ -306,6 +340,10 @@ void BedrockServer::sync()
             for (auto& cmd : commands) {
                 _commandQueue.push(move(cmd));
             }
+
+            // Clear rate limit state since we're transitioning away from leading. Any blocks accumulated
+            // while leading are no longer meaningful — commands will be re-queued against new leader state.
+            _blockingCommandQueue.clearRateLimits();
         }
 
         // Reset some state on falling out of leading. This could be normal, if we're just shutting down, or it
@@ -313,45 +351,6 @@ void BedrockServer::sync()
         if ((preUpdateState == SQLiteNodeState::LEADING || preUpdateState == SQLiteNodeState::STANDINGDOWN) &&
             (getState() != SQLiteNodeState::LEADING && getState() != SQLiteNodeState::STANDINGDOWN)) {
             shutdownTimer.safeNodeState = chrono::steady_clock::now();
-
-            // If we bailed out while doing a upgradeDB, clear state
-            if (_upgradeInProgress) {
-                _upgradeInProgress = false;
-                if (committingCommand) {
-                    db.rollback();
-                    committingCommand = false;
-                }
-            }
-
-            // If we're not leading, we're not upgrading, but we will need to check for upgrades again next time we go leading, so be ready for that.
-            _upgradeCompleted = false;
-
-            // We should give up an any commands, and let them be re-escalated. If commands were initiated locally,
-            // we can just re-queue them, they will get re-checked once things clear up, and then they'll get
-            // processed here, or escalated to the new leader. Commands initiated on followers just get dropped,
-            // they will need to be re-escalated, potentially to a different leader.
-            int requeued = 0;
-            int dropped = 0;
-            try {
-                while (true) {
-                    // Reset this to blank. This releases the existing command and allows it to get cleaned up.
-                    command = unique_ptr<BedrockCommand>(nullptr);
-                    command = _syncNodeQueuedCommands.pop();
-                    if (command->initiatingClientID) {
-                        // This one came from a local client, so we can save it for later.
-                        _commandQueue.push(move(command));
-                    }
-                }
-            } catch (const out_of_range& e) {
-                if (dropped) {
-                    SWARN("Abruptly stopped LEADING. Re-queued " << requeued << " commands, Dropped " << dropped << " commands.");
-                } else {
-                    SINFO("Abruptly stopped LEADING. Re-queued " << requeued << " commands, Dropped " << dropped << " commands.");
-                }
-
-                // command will be null here, we should be able to restart the loop.
-                continue;
-            }
         }
 
         // Now that we've cleared any state associated with switching away from leading, we can bail out and try again
@@ -360,269 +359,32 @@ void BedrockServer::sync()
             continue;
         }
 
-        // If we've just switched to the leading state, we want to upgrade the DB. We set a global `upgradeInProgress`
-        // flag to prevent workers from trying to use the DB while we do this.
-        // It's also possible for the upgrade to fail on the first try, in the case that our followers weren't ready to
-        // receive the transaction when we started. In this case, we'll try the upgrade again if we were already
-        // leading, and the upgrade is still in progress (because the first try failed), and we're not currently
-        // attempting to commit it.
-        if ((preUpdateState != SQLiteNodeState::LEADING && getState() == SQLiteNodeState::LEADING) ||
-            (getState() == SQLiteNodeState::LEADING && _upgradeInProgress && !committingCommand)) {
-            // Store this before we start writing to the DB, which can take a while depending on what changes were made
-            // (for instance, adding an index).
-            _upgradeInProgress = true;
-            if (!_syncNode->hasQuorum()) {
-                // We are now "upgrading" but we won't actually start the commit until the cluster is sufficiently
-                // connected. This is because if we need to roll back the commit, it disconnects the entire cluster,
-                // which is more likely to trigger the same thing to happen again, making cluster startup take
-                // significantly longer. In this case we'll just loop again, like if the upgrade failed.
-                SINFO("Waiting for quorum availability before running UpgradeDB.");
+        // If _upgradeCompleted is set, I.e., we've run at least one upgrade, we can skip this block.
+        // Otherwise, if we're leading, run the upgrade command, and wait for it to finish before we run anything else.
+        if (!_upgradeCompleted && !upgradeCommandRunning && getState() == SQLiteNodeState::LEADING) {
+            if (!_syncNode->majorityOfFollowersSubscribed()) {
+                // We stand up as soon as a majority of peers are logged in, but a peer doesn't receive transactions
+                // until it has gone SUBSCRIBING -> FOLLOWING, which takes a moment longer. Committing the upgrade in
+                // that window means most of the cluster doesn't get the schema change from us and has to pick it up
+                // by synchronizing later, so wait for them instead.
+                SINFO("Waiting for followers to subscribe before running UpgradeDB.");
                 continue;
             }
-            if (_upgradeDB(db)) {
-                committingCommand = true;
-                _syncNode->startCommit(SQLiteNode::QUORUM);
-                _lastQuorumCommandTime = STimeNow();
+            auto upgrade = make_unique<BedrockServerUpgradeCommand>(*this);
+            upgradeCommand = upgrade.get();
+            upgrade->destructionCallback = &upgradeCommandFinished;
+            upgradeCommandRunning = true;
+            runCommand(move(upgrade), true);
 
-                // This interrupts the next poll loop immediately. This prevents a 1-second wait when running as a single server.
-                _notifyDoneSync.push(true);
-                SDEBUG("Finished sending distributed transaction for db upgrade.");
-
-                // As it's a quorum commit, we'll need to read from peers. Let's start the next loop iteration.
-                continue;
-            } else {
-                // If we're not doing an upgrade, we don't need to keep suppressing multi-write, and we're done with
-                // the upgradeInProgress flag.
-                _upgradeInProgress = false;
-                _upgradeCompleted = true;
-                SINFO("UpgradeDB skipped, done.");
-            }
-        }
-
-        // If we started a commit, and one's not in progress, then we've finished it and we'll take that command and
-        // stick it back in the appropriate queue.
-        if (committingCommand && !_syncNode->commitInProgress()) {
-            // Record the time spent, unless we were upgrading, in which case, there's no command to write to.
-            if (command) {
-                command->stopTiming(BedrockCommand::COMMIT_SYNC);
-            }
-            committingCommand = false;
-
-            // If we were upgrading, there's no response to send, we're just done.
-            if (_upgradeInProgress) {
-                if (_syncNode->commitSucceeded()) {
-                    _upgradeInProgress = false;
-                    _upgradeCompleted = true;
-                    SINFO("UpgradeDB succeeded, done.");
-                    _notifyDone.push(true);
-                } else {
-                    SINFO("UpgradeDB failed, trying again.");
-                }
-                continue;
-            }
-
-            if (command->shouldPostProcess() && command->response.methodLine == "200 OK") {
-                // PostProcess if the command should run postProcess, and there have been no errors thrown thus far.
-                core.postProcessCommand(command, false);
-            }
-
-            if (_syncNode->commitSucceeded()) {
-                if (command) {
-                    SINFO("[performance] Sync thread finished committing command " << command->request.methodLine);
-                    _conflictManager.recordTables(command->request.methodLine, db.getTablesUsed());
-
-                    // Otherwise, save the commit count, mark this command as complete, and reply.
-                    command->response["commitCount"] = to_string(db.getCommitCount());
-                    command->complete = true;
-                    _reply(command);
-                } else {
-                    SINFO("Sync thread finished committing non-command");
-                }
-            } else {
-                // This should only happen if the cluster becomes largely disconnected while we were in the process of
-                // committing a QUORUM command - if we no longer have enough peers to reach QUORUM, we'll fall out of
-                // leading. This code won't actually run until the node comes back up in a LEADING or FOLLOWING
-                // state, because this loop is skipped except when LEADING, FOLLOWING, or STANDINGDOWN. It's also
-                // theoretically feasible for this to happen if a follower fails to commit a transaction, but that
-                // probably indicates a bug (or a follower disk failure).
-                if (command) {
-                    SINFO("requeueing command " << command->request.methodLine
-                          << " after failed sync commit. Sync thread has " << _syncNodeQueuedCommands.size()
-                          << " queued commands.");
-                    _syncNodeQueuedCommands.push(move(command));
-                    recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
-                    recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
-                                        .value = (double)_syncNodeQueuedCommands.size()});
-                } else {
-                    SERROR("Unexpected sync thread commit state.");
-                }
-            }
-        }
-
-        // We're either leading, standing down, or following. There could be a commit in progress on `command`, but
-        // there could also be other finished work to handle while we wait for that to complete. Let's see if we can
-        // handle any of that work.
-        try {
-            // We don't start processing a new command until we've completed any existing ones.
-            if (committingCommand) {
-                continue;
-            }
-
-            // Don't escalate, leader can't handle the command anyway. Don't even dequeue the command, just leave it
-            // until one of these states changes. This prevents an endless loop of escalating commands, having
-            // SQLiteNode re-queue them because leader is standing down, and then escalating them again until leader
-            // sorts itself out.
-            if (getState() == SQLiteNodeState::FOLLOWING && _syncNode->leaderState() == SQLiteNodeState::STANDINGDOWN) {
-                continue;
-            }
-
-            // We want to run through all of the commands in our queue. However, we set a maximum limit. This list is
-            // potentially infinite, as we can add new commands to the list as we iterate across it (coming from
-            // workers), and we will need to break and read from the network to see what to do next at some point.
-            // Additionally, in exceptional cases, if we get stuck in this loop for more than 64k commands, we can hit
-            // the internal limit of the buffer for the pipe inside _syncNodeQueuedCommands, and writes there will
-            // block, and this can cause deadlocks in various places. This is cleared every time we run `postPoll` for
-            // _syncNodeQueuedCommands, which occurs when break out of this loop, so we do so periodically to avoid
-            // this.
-            // TODO: We could potentially make writes to the pipe in the queue non-blocking and help to mitigate that
-            // part of this issue as well.
-            size_t escalateCount = 0;
-            while (++escalateCount < 1000) {
-                AutoTimerTime escalateTime(escalateLoopTimer);
-
-                // Reset this to blank. This releases the existing command and allows it to get cleaned up.
-                command = unique_ptr<BedrockCommand>(nullptr);
-
-                // Get the next sync node command to work on.
-                command = _syncNodeQueuedCommands.pop();
-
-                // We got a command to work on! Set our log prefix to the request ID.
-                SAUTOPREFIX(command->request);
-                SINFO("Sync thread dequeued command " << command->request.methodLine << ". Sync thread has "
-                      << _syncNodeQueuedCommands.size() << " queued commands.");
-
-                recordMetric(Metric{.name = "bedrock.syncThread.dequeue", .type = MetricType::Counter, .value = 1});
-                recordMetric(Metric{.name = "bedrock.syncThread.depth", .type = MetricType::Gauge,
-                                    .value = (double)_syncNodeQueuedCommands.size()});
-
-                if (command->timeout() < STimeNow()) {
-                    SINFO("Command '" << command->request.methodLine << "' timed out in sync thread queue, sending back to main queue.");
-                    _commandQueue.push(move(command));
-                    break;
-                }
-
-                // Set the function that will be called if this thread's signal handler catches an unrecoverable error,
-                // like a segfault. Note that it's possible we're in the middle of sending a message to peers when we call
-                // this, which would probably make this message malformed. This is the best we can do.
-                SSetSignalHandlerDieFunc([&](){
-                    _clusterMessenger->runOnAll(_generateCrashMessage(command));
-                    return addLogParams("CRASHING from BedrockServer::sync, command:" +  command->request.methodLine, command->request.nameValueMap);
-                });
-
-                // And now we'll decide how to handle it.
-                if (getState() == SQLiteNodeState::LEADING || getState() == SQLiteNodeState::STANDINGDOWN) {
-                    // We peek commands here in the sync thread to be able to run peek and process as part of the same
-                    // transaction. This guarantees that any checks made in peek are still valid in process, as the DB can't
-                    // have changed in the meantime.
-                    // IMPORTANT: This check is omitted for commands with an HTTPS request object, because we don't want to
-                    // risk duplicating that request. If your command creates an HTTPS request, it needs to explicitly
-                    // re-verify that any checks made in peek are still valid in process.
-                    if (!command->httpsRequests.size()) {
-                        if (command->shouldPrePeek() && !command->repeek) {
-                            core.prePeekCommand(command, false);
-                        }
-
-                        // This command finsihed in prePeek, which likely means it threw.
-                        // We'll respond to it now, either directly or by sending it back to the sync thread.
-                        if (command->complete) {
-                            SINFO("Command completed in prePeek, replying now.");
-                            _reply(command);
-                            break;
-                        }
-
-                        BedrockCore::RESULT result = core.peekCommand(command, true);
-                        if (result == BedrockCore::RESULT::COMPLETE) {
-                            // This command completed in peek, respond to it appropriately, either directly or by sending it
-                            // back to the sync thread.
-                            SASSERT(command->complete);
-                            _reply(command);
-
-                            break;
-                        } else if (result == BedrockCore::RESULT::SHOULD_PROCESS) {
-                            // This is sort of the "default" case after checking if this command was complete above. If so,
-                            // we'll fall through to calling processCommand below.
-                        } else {
-                            SERROR("peekCommand (" << command->request.getVerb() << ") returned invalid result code: " << (int)result);
-                        }
-
-                        // If this command attempted an HTTP request, kill it.
-                        if (command->httpsRequests.size()) {
-                            SWARN("Killing command " << command->request.methodLine << " that attempted HTTPS request in sync thread.");
-                            command->response.clear();
-                            command->response.methodLine = "500 Refused";
-                            command->complete = true;
-                            _reply(command);
-                            core.rollback();
-                            break;
-                        }
-                    }
-
-                    BedrockCore::RESULT result = core.processCommand(command, true);
-                    if (result == BedrockCore::RESULT::NEEDS_COMMIT) {
-                        // The processor says we need to commit this, so let's start that process.
-                        committingCommand = true;
-                        SINFO("[performance] Sync thread beginning committing command " << command->request.methodLine);
-                        // START TIMING.
-                        command->startTiming(BedrockCommand::COMMIT_SYNC);
-                        _syncNode->startCommit(command->writeConsistency);
-
-                        // And we'll start the next main loop.
-                        // NOTE: This will cause us to read from the network again. This, in theory, is fine, but we saw
-                        // performance problems in the past trying to do something similar on every commit. This may be
-                        // alleviated now that we're only doing this on *sync* commits instead of all commits, which should
-                        // be a much smaller fraction of all our traffic. We set nextActivity here so that there's no
-                        // timeout before we'll give up on poll() if there's nothing to read.
-                        nextActivity = STimeNow();
-                        break;
-                    } else if (result == BedrockCore::RESULT::NO_COMMIT_REQUIRED) {
-                        // Otherwise, the command doesn't need a commit (maybe it was an error, or it didn't have any work
-                        // to do). We'll just respond.
-                        _reply(command);
-                    } else if (result == BedrockCore::RESULT::SERVER_NOT_LEADING) {
-                        SINFO("Server stopped leading, re-queueing commad");
-                        _commandQueue.push(move(command));
-                        break;
-                    } else {
-                        SERROR("processCommand (" << command->request.getVerb() << ") returned invalid result code: " << (int)result);
-                    }
-
-                    // When we're leading, we'll try and handle one command and then stop.
-                    break;
-                } else if (getState() == SQLiteNodeState::FOLLOWING) {
-                    SWARN("Sync thread has command when following. Re-queueing");
-                    _commandQueue.push(move(command));
-                }
-            }
-            if (escalateCount == 1000) {
-                SINFO("Escalated 1000 commands without hitting the end of the queue. Breaking.");
-            }
-        } catch (const out_of_range& e) {
-            // _syncNodeQueuedCommands had no commands to work on, we'll need to re-poll for some.
+            // This interrupts the next poll loop immediately. This prevents a 1-second wait when running as a single server.
+            _notifyDoneSync.push(true);
             continue;
         }
     } while (!_syncNode->shutdownComplete() || BedrockCommand::getCommandCount());
 
-    SSetSignalHandlerDieFunc([](){
+    SSetSignalHandlerDieFunc([]() {
         return "Dying in shutdown";
     });
-
-    // If we forced a shutdown mid-transaction (this can happen, if, for instance, we hit our graceful timeout between
-    // getting a `BEGIN_TRANSACTION` and `COMMIT_TRANSACTION`) then we need to roll back the existing transaction and
-    // release the lock.
-    if (_syncNode->commitInProgress()) {
-        SWARN("Shutting down mid-commit. Rolling back.");
-        db.rollback();
-    }
 
     // We've finished shutting down the sync node, tell the workers that it's finished.
     _shutdownState.store(DONE);
@@ -661,25 +423,28 @@ void BedrockServer::sync()
         plugin.second->serverStopping();
     }
 
-    // We clear this before the _syncNode that it references.
-    _clusterMessenger.reset();
+    _journalDeleter.stop();
 
-    // Release our handle to this pointer. Any other functions that are still using it will keep the object alive
-    // until they return.
+    // Release the server's references in dependency order. Other threads may still hold temporary references.
+    atomic_store(&_clusterMessenger, shared_ptr<SQLiteClusterMessenger>(nullptr));
     atomic_store(&_syncNode, shared_ptr<SQLiteNode>(nullptr));
+    atomic_store(&_dbPool, shared_ptr<SQLitePool>(nullptr));
+
+    // The custom deleter signals only after the pool and all its database handles have been destroyed.
+    SINFO("Waiting for DB pool destruction.");
+    while (dbPoolDestructionComplete.wait_for(chrono::seconds(5)) != future_status::ready) {
+        SWARN("Still waiting for DB pool destruction.");
+    }
+    SINFO("DB pool destroyed.");
 
     // If we're not detaching, save that we're shutting down.
     if (!_detach) {
-        ofstream file("/var/log/bedrock_shutdown", std::ios::app);
+        ofstream file("/var/log/bedrock_shutdown", ios::app);
         if (file) {
             file << "shutdown " << getpid() << " " << SComposeTime("%Y-%m-%dT%H:%M:%S", STimeNow()) << endl;
             file.close();
         }
     }
-
-    // Release the current DB pool, and zero out our pointer. If any socket threads hold a handle to `_syncNode`, they will keep this in existence
-    // until they release it.
-    _dbPool = nullptr;
 
     // We're really done, store our flag so main() can be aware.
     _syncLoopShouldBeRunning.store(false);
@@ -689,6 +454,7 @@ void BedrockServer::worker(int threadId)
 {
     // Worker 0 is the "blockingCommit" thread.
     SInitialize(threadId ? "worker" + to_string(threadId) : "blockingCommit");
+    isBlockingCommitThread = (threadId == 0);
 
     // Command to work on. This default command is replaced when we find work to do.
     unique_ptr<BedrockCommand> command(nullptr);
@@ -701,7 +467,7 @@ void BedrockServer::worker(int threadId)
     while (true) {
         try {
             // Set a signal handler function that we can call even if we die early with no command.
-            SSetSignalHandlerDieFunc([&](){
+            SSetSignalHandlerDieFunc([&]() {
                 return "Die function called early with no command, probably died in `commandQueue.get`.";
             });
 
@@ -711,11 +477,28 @@ void BedrockServer::worker(int threadId)
             SAUTOPREFIX(command->request);
             SINFO("Dequeued command " << command->request.methodLine << " (" << command->id << ") in worker, "
                   << commandQueue.size() << " commands in " << (threadId ? "" : "blocking") << " queue.");
+
+            // Capture the identifier and command name so we can attribute the blocking execution time back to the
+            // rate limiter after the command finishes. We time every command run on the blocking thread, recording against
+            // the global rate limiter and its command name always, and its identifier when it is set.
+            const string blockingIdentifier = (threadId == 0) ? command->blockingQueueRateLimitIdentifier : "";
+            const string commandName = command->request.methodLine;
+            const uint64_t blockingStart = (threadId == 0) ? STimeNow() : 0;
+            SQLite::resetCommitLockWait();
+
             runCommand(move(command), threadId == 0, false);
+
+            if (blockingStart) {
+                // Waiting for the commit lock is caused by unrelated cluster contention, so it isn't the identifier's
+                // work and must not count toward its rate limit.
+                const uint64_t elapsedUS = STimeNow() - blockingStart;
+                const uint64_t commitLockWaitUS = SQLite::getCommitLockWait();
+                _blockingCommandQueue.recordExecutionTime(blockingIdentifier, commandName, elapsedUS > commitLockWaitUS ? elapsedUS - commitLockWaitUS : 0);
+            }
         } catch (const BedrockCommandQueue::timeout_error& e) {
             // No commands to process after 1 second.
             // If the sync node has shut down, we can return now, there will be no more work to do.
-            if  (_shutdownState.load() == DONE) {
+            if (_shutdownState.load() == DONE) {
                 SINFO("No commands found in queue and DONE.");
                 return;
             }
@@ -723,7 +506,8 @@ void BedrockServer::worker(int threadId)
     }
 }
 
-bool BedrockServer::isShuttingDown() {
+bool BedrockServer::isShuttingDown()
+{
     bool shuttingDown = false;
     auto _syncNodeCopy = atomic_load(&_syncNode);
     if (_shutdownState.load() != RUNNING || (_syncNodeCopy && _syncNodeCopy->getState() == SQLiteNodeState::STANDINGDOWN)) {
@@ -732,30 +516,26 @@ bool BedrockServer::isShuttingDown() {
     return shuttingDown;
 }
 
-void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlocking, bool hasDedicatedThread) {
-    // If there's no sync node (because we're detaching/attaching), we can only queue a command for later.
-    // Also,if this command is scheduled in the future, we can't just run it, we need to enqueue it to run at that point.
-    // This functionality will go away as we remove the queues from bedrock, and so this can be removed at that time.
-    {
-        auto _syncNodeCopy = atomic_load(&_syncNode);
-        if (!_syncNodeCopy || _command->request.calcU64("commandExecuteTime") > STimeNow()) {
-            _commandQueue.push(move(_command));
-            return;
-        }
-    }
-
+void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlocking, bool hasDedicatedThread)
+{
     // This takes ownership of the passed command. By calling the move constructor, the caller's unique_ptr is now empty, and so when the one here goes out of scope (i.e., this function
     // returns), the command is destroyed.
     unique_ptr<BedrockCommand> command(move(_command));
 
     SAUTOPREFIX(command->request);
 
+    // If the command has already timed out, reply as such.
+    if (BedrockCore::isTimedOut(command, nullptr, this)) {
+        _reply(command);
+        return;
+    }
+
     // Set the function that lets the signal handler know which command caused a problem, in case that happens.
     // If a signal is caught on this thread, which should only happen for unrecoverable, yet synchronous
     // signals, like SIGSEGV, this function will be called.
-    SSetSignalHandlerDieFunc([&](){
-        _clusterMessenger->runOnAll(_generateCrashMessage(command));
-        return addLogParams("CRASHING from BedrockServer::runCommand, command:" +  command->request.methodLine, command->request.nameValueMap);
+    SSetSignalHandlerDieFunc([&]() {
+        atomic_load(&_clusterMessenger)->runOnAll(_generateCrashMessage(command));
+        return addLogParams("CRASHING from BedrockServer::runCommand, command:" + command->request.methodLine, command->request.nameValueMap);
     });
 
     // If we dequeue a status or control command, handle it immediately.
@@ -765,18 +545,37 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
 
     // Check if this command would be likely to cause a crash
     if (_wouldCrash(command)) {
-        // If so, make a lot of noise, and respond 500 without processing it.
-        SALERT("REJECTING CRASH-INDUCING COMMAND, command:" +  command->request.methodLine, command->request.nameValueMap);
+        // If so, make a lot of noise, and respond 500 without processing it. WARN instead of ALERT to avoid BugBot issues.
+        SWARN("REJECTING CRASH-INDUCING COMMAND, command:" + command->request.methodLine, command->request.nameValueMap);
         command->response.methodLine = "500 Refused";
         command->complete = true;
         _reply(command);
         return;
     }
 
-    // We just spin until the node looks ready to go. Typically, this doesn't happen expect briefly at startup.
-    size_t waitCount = 0;
-    while (_upgradeInProgress || (getState() != SQLiteNodeState::LEADING && getState() != SQLiteNodeState::FOLLOWING)) {
+    // If there's no sync node (because we're detaching/attaching), we can't run a command right now.
+    // Also, if this command is scheduled in the future, we can't run it either, we need to enqueue it to run at that point.
+    // This functionality will go away as we remove the queues from bedrock, and so this can be removed at that time.
+    {
+        auto _syncNodeCopy = atomic_load(&_syncNode);
+        if (!_syncNodeCopy || command->request.calcU64("commandExecuteTime") > STimeNow()) {
+            _commandQueue.push(move(command));
+            return;
+        }
+    }
 
+    size_t waitCount = 0;
+
+    // We just spin until the node looks ready to go. Typically, this doesn't happen expect briefly at startup.
+    // We specifically exclude `STANDINGDOWN` because even though we *can* process commands in this state, the intention
+    // here is to shut the node down and so we want to stop building a backlog of in-process commands that prevent
+    // standdown from completing. They will get blocked until we hit our final FOLLOWING state and then finished.
+    while (!dbReadyToHandleRequests() || getState() == SQLiteNodeState::STANDINGDOWN) {
+        if (dynamic_cast<BedrockServerUpgradeCommand*>(command.get())) {
+            // the upgrade command is exempted from this loop because it needs to run to make the
+            // dbready to handle commands.
+            break;
+        }
         // It's feasible that our command times out in this loop. In this case, we do not have a DB object to pass.
         // The only implication of this is the response does not get the commitCount attached to it.
         if (BedrockCore::isTimedOut(command, nullptr, this)) {
@@ -800,7 +599,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
     // for a previous commit to be delivered to this follower);
     // 2. Any commands if the current version of the code is not the same one as leader is executing.
     if (getState() == SQLiteNodeState::FOLLOWING && !command->complete && (command->escalateImmediately || _version != _leaderVersion.load())) {
-        auto _clusterMessengerCopy = _clusterMessenger;
+        auto _clusterMessengerCopy = atomic_load(&_clusterMessenger);
         if (command->escalateImmediately && _clusterMessengerCopy && _clusterMessengerCopy->runOnPeer(*command, true)) {
             // command->complete is now true for this command. It will get handled a few lines below.
             SINFO("Immediately escalated " << command->request.methodLine << " to leader.");
@@ -816,7 +615,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
     // If we happen to be synchronizing but the command port is open, which is an uncommon but possible scenario (i.e., we were momentarily disconnected from leader and need to catch back
     // up), we will forward commands to any other follower similar to if we were running as a different version from leader.
     if (getState() == SQLiteNodeState::SYNCHRONIZING) {
-        auto _clusterMessengerCopy = _clusterMessenger;
+        auto _clusterMessengerCopy = atomic_load(&_clusterMessenger);
         bool result = _clusterMessengerCopy->runOnPeer(*command, false);
         if (result) {
             SINFO("Synchronizing while accepting commands; successfully forwarded the command to peer", {{"command", command->request.methodLine}});
@@ -845,41 +644,47 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
         SINFO("mockRequest set for command '" << command->request.methodLine << "'.");
     }
 
-    // See if this is a feasible command to write parallel. If not, then be ready to forward it to the sync
-    // thread, if it doesn't finish in peek.
-    bool canWriteParallel = _multiWriteEnabled.load();
-    if (canWriteParallel) {
-        // If multi-write is enabled, then we need to make sure the command isn't blacklisted.
-        shared_lock<decltype(_blacklistedParallelCommandMutex)> lock(_blacklistedParallelCommandMutex);
-        canWriteParallel =
-            (_blacklistedParallelCommands.find(command->request.methodLine) == _blacklistedParallelCommands.end());
+    // Commands named in `-synchronousCommands` run on the blocking commit thread. Hand this one off to that queue,
+    // unless we're already on that thread (worker 0 calls us with `isBlocking` set, and re-pushing here would spin).
+    // If we're not LEADING we take the normal path instead, which peeks locally and escalates to leader if it needs to
+    // write; the leader sets this flag again when it builds the escalated command.
+    if (command->isSynchronous && !isBlocking && getState() == SQLiteNodeState::LEADING) {
+        SINFO("Sending synchronous command '" << command->request.methodLine << "' to blocking queue with size "
+              << _blockingCommandQueue.size());
+        try {
+            // BedrockBlockingCommandQueue::push() guarantees that any exception (e.g., rate limiting) is thrown before
+            // the underlying move() into the queue occurs, so `command` is still valid in the catch block.
+            _blockingCommandQueue.push(move(command));
+        } catch (const SException& e) {
+            command->response.methodLine = e.what();
+            command->complete = true;
+            _reply(command);
+        }
+        return;
     }
 
-    int64_t lastConflictPage = 0;
+    int64_t lastConflictIdentifier = 0;
     string lastConflictLocation;
     while (true) {
-        // More checks for parallel writing.
-        canWriteParallel = canWriteParallel && (getState() == SQLiteNodeState::LEADING);
-        canWriteParallel = canWriteParallel && (command->writeConsistency == SQLiteNode::ASYNC);
-
         // If there are outstanding HTTPS requests on this command (from a previous call to `peek`) we process them here.
         command->waitForHTTPSRequests();
 
         // Get a DB handle to work on. This will automatically be returned when dbScope goes out of scope.
-        if (!_dbPool) {
+        auto dbPool = getDBPool();
+        if (!dbPool) {
             SERROR("Can't run a command with no DB pool");
         }
         {
-            SQLiteScopedHandle dbScope(*_dbPool, _dbPool->getIndex());
+            uint64_t dbHandleStartTime = STimeNow();
+            SQLiteScopedHandle dbScope(*dbPool, dbPool->getIndex());
             SQLite& db = dbScope.db();
+            command->recordTiming(BedrockCommand::DB_HANDLE, dbHandleStartTime);
             BedrockCore core(db, *this);
 
             // If the command has already timed out when we get it, we can return early here without peeking it.
-            // We'd also catch that the command timed out in `peek`, but this can cause some weird side-effects. For
-            // instance, we saw QUORUM commands that make HTTPS requests time out in the sync thread, which caused them
-            // to be returned to the main queue, where they would have timed out in `peek`, but it was never called
-            // because the commands already had a HTTPS request attached, and then they were immediately re-sent to the
-            // sync queue, because of the QUORUM consistency requirement, resulting in an endless loop.
+            // We'd also catch that the command timed out in `peek`, but this can cause some weird side-effects: a
+            // command that already has a HTTPS request attached doesn't get peeked, so anything that re-queues such a
+            // command without checking the timeout first can bounce it between queues indefinitely.
             if (core.isTimedOut(command, &db, this)) {
                 _reply(command);
                 return;
@@ -906,9 +711,6 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                 return;
             }
 
-            // If we've changed out of leading, we need to notice that.
-            canWriteParallel = canWriteParallel && (getState() == SQLiteNodeState::LEADING);
-
             // If the command should run prePeek, do that now .
             if (!command->repeek && !command->httpsRequests.size() && command->shouldPrePeek()) {
                 core.prePeekCommand(command, isBlocking);
@@ -919,15 +721,15 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                 }
             }
 
-            auto *timer = new BedrockCore::AutoTimer(command, BedrockCommand::QUEUE_PAGE_LOCK);
+            auto* timer = new BedrockCore::AutoTimer(command, BedrockCommand::QUEUE_PAGE_LOCK);
             uint64_t conflictLockStartTime = 0;
-            if (lastConflictPage) {
+            if (lastConflictIdentifier) {
                 conflictLockStartTime = STimeNow();
             }
             {
-                PageLockGuard pageLock(lastConflictPage);
-                if (lastConflictPage) {
-                    SINFO("Waited " << (STimeNow() - conflictLockStartTime) << "us for lock on db page " << lastConflictPage << ".");
+                ConflictLockGuard conflictLock(lastConflictIdentifier);
+                if (lastConflictIdentifier) {
+                    SINFO("Waited " << (STimeNow() - conflictLockStartTime) << "us for lock on conflict key " << lastConflictIdentifier << " (" << lastConflictLocation << ").");
                 }
                 delete timer;
 
@@ -949,40 +751,33 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                         if (command->repeek || !command->areHttpsRequestsComplete()) {
                             // Roll back the existing transaction, but only if we are inside an transaction
                             if (calledPeek) {
-                                core.rollback();
+                                core.rollback(command->getMethodName());
                             }
 
                             // Jump back to the top of our main `while (true)` loop and run the network activity loop again.
                             continue;
                         }
-                    } else {
-                        // If we haven't sent a quorum command to the sync thread in a while, auto-promote one.
-                        uint64_t now = STimeNow();
-                        if (now > (_lastQuorumCommandTime + (_quorumCheckpointSeconds * 1'000'000))) {
-                            SINFO("Forcing QUORUM for command '" << command->request.methodLine << "'.");
-                            _lastQuorumCommandTime = now;
-                            command->writeConsistency = SQLiteNode::QUORUM;
-                            canWriteParallel = false;
-                        }
                     }
 
-                    // Peek wasn't enough to handle this command. See if we think it should be writable in parallel.
-                    if (!canWriteParallel) {
-                        // Roll back the transaction, it'll get re-run in the sync thread.
-                        core.rollback();
+                    // We checked this before peeking, but we can have started leading since then, which puts us back to
+                    // waiting on the DB upgrade. Send the command back to the main queue, where it waits for that like
+                    // any other command. The command that runs the upgrade is exempt, or it would wait on itself.
+                    if (!dbReadyToHandleRequests() && !dynamic_cast<BedrockServerUpgradeCommand*>(command.get())) {
+                        core.rollback(command->getMethodName());
                         dbScope.release();
-                        auto _clusterMessengerCopy = _clusterMessenger;
-                        if (getState() == SQLiteNodeState::LEADING) {
-                            // Limit the command timeout to 20s to avoid blocking the sync thread long enough to cause the cluster to give up and elect a new leader (causing a fork), which happens
-                            // after 30s.
-                            command->setTimeout(20'000);
-                            SINFO("Sending non-parallel command " << command->request.methodLine
-                                  << " to sync thread. Sync thread has " << _syncNodeQueuedCommands.size() << " queued commands.");
-                            _syncNodeQueuedCommands.push(move(command));
-                            recordMetric(Metric{.name = "bedrock.syncThreadQueue.enqueue", .type = MetricType::Counter, .value = 1});
-                            recordMetric(Metric{.name = "bedrock.syncThreadQueue.depth", .type = MetricType::Gauge,
-                                                .value = (double)_syncNodeQueuedCommands.size()});
-                        } else if (_clusterMessengerCopy && _clusterMessengerCopy->runOnPeer(*command, true)) {
+                        SINFO("Started leading before the DB upgrade finished, re-queueing " << command->request.methodLine << ".");
+                        _commandQueue.push(move(command));
+                        return;
+                    }
+
+                    // Peek wasn't enough to handle this command, so it needs to write, and only the leader can do
+                    // that.
+                    if (getState() != SQLiteNodeState::LEADING) {
+                        // Roll back the transaction, it'll get re-run wherever this command ends up.
+                        core.rollback(command->getMethodName());
+                        dbScope.release();
+                        auto _clusterMessengerCopy = atomic_load(&_clusterMessenger);
+                        if (_clusterMessengerCopy && _clusterMessengerCopy->runOnPeer(*command, true)) {
                             SINFO("Escalated " << command->request.methodLine << " to leader and complete, responding.");
                             _reply(command);
                         } else {
@@ -1000,25 +795,30 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                     BedrockCore::RESULT result = core.processCommand(command, isBlocking);
                     if (result == BedrockCore::RESULT::NEEDS_COMMIT) {
                         // If processCommand returned true, then we need to do a commit. Otherwise, the command is
-                        // done, and we just need to respond. Before we commit, we need to grab the sync thread
-                        // lock. Because the sync thread grabs an exclusive lock on this wrapping any transactions
-                        // that it performs, we'll get this lock while the sync thread isn't in the process of
-                        // handling a transaction, thus guaranteeing that we can't commit and cause a conflict on
-                        // the sync thread. We can still get conflicts here, as the sync thread might have
-                        // performed a transaction after we called `processCommand` and before we call `commit`,
-                        // or we could conflict with another worker thread, but the sync thread will never see a
-                        // conflict as long as we don't commit while it's performing a transaction. This is scoped
-                        // to the minimum time required.
-                        bool commitSuccess = false;
+                        // done, and we just need to respond. A competing writer can cause a conflict even after
+                        // processCommand has finished.
+                        SQLiteCore::COMMIT_RESULT commitResult = SQLiteCore::COMMIT_RESULT::CONFLICT;
                         bool commitConflict = false;
                         uint64_t transactionID = 0;
                         string transactionHash;
+
+                        // Let's use a default value of 0 for the time to acquire the lock, which would work as a try_lock.
+                        chrono::microseconds timeToCommit = chrono::microseconds(0);
                         {
                             BedrockCore::AutoTimer timer(command, isBlocking ? BedrockCommand::BLOCKING_COMMIT_WORKER : BedrockCommand::COMMIT_WORKER);
-                            void (*onPrepareHandler)(SQLite& db, int64_t tableID) = nullptr;
+                            void (* onPrepareHandler)(SQLite& db, int64_t tableID) = nullptr;
                             bool enableOnPrepareNotifications = command->shouldEnableOnPrepareNotification(db, &onPrepareHandler);
-                            commitSuccess = core.commit(*_syncNode, transactionID, transactionHash, enableOnPrepareNotifications,
-                                                        onPrepareHandler, &commitConflict);
+
+                            // We want to calculate the remaining time for this command before we try to commit. We cap the wait at the process timeout. It's possible that it will throw.
+                            // If that's the case, we will still allow the commit flow to happen passing a 0 timeout, making it behave as a try_lock and still commit it if there's no wait time for the mutex.
+                            try {
+                                timeToCommit = core.getRemainingTime(command, true);
+                            } catch (const SException& e) {
+                                SINFO("Command '" << command->getMethodName() << "' timed out before commit.");
+                            }
+                            commitResult = core.commit(*_syncNode, transactionID, transactionHash, command->getMethodName(),
+                                                       enableOnPrepareNotifications, onPrepareHandler, timeToCommit,
+                                                       &command->shouldAbort, &commitConflict);
 
                             if (getState() != SQLiteNodeState::LEADING) {
                                 SINFO("Stopped leading while trying to commit, will retry.");
@@ -1030,18 +830,30 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                                 continue;
                             }
                         }
-                        if (commitSuccess) {
+                        if (commitResult == SQLiteCore::COMMIT_RESULT::OK) {
                             // Tell the sync node that there's been a commit so that it can jump out of it's "poll"
                             // loop and send it to followers. NOTE: we don't check for null here, that should be
                             // impossible inside a worker thread.
-                            _syncNode->notifyCommit();
+                            if (transactionID) {
+                                _syncNode->notifyCommit();
+                            }
                             _conflictManager.recordTables(command->request.methodLine, db.getTablesUsed());
-                            // So we must still be leading, and at this point our commit has succeeded, let's
-                            // mark it as complete. We add the currentCommit count here as well.
+                            // A subsequent follower read must wait for this write even if an earlier CID is still in flight.
+                            command->response["commitCount"] = to_string(max(transactionID, db.getCommitCount()));
+                            command->complete = true;
+                        } else if (commitResult == SQLiteCore::COMMIT_RESULT::TIMEOUT && command->httpsRequests.empty()) {
+                            // A long wait for the commit lock means the leader is overloaded. Retrying would run the command
+                            // again and queue it behind the same writers, and eventually end up in the blockingCommit thread, so we fail it.
+                            // Commands with HTTPS requests keep retrying, because failing them would lose the result of a call
+                            // to an outside service that already happened.
+                            SINFO("Timed out waiting for commit lock, failing " << command->request.methodLine);
+                            command->response.methodLine = "555 Timeout waiting for commit lock";
                             command->response["commitCount"] = to_string(db.getCommitCount());
                             command->complete = true;
-                        } else {
-                            SINFO("Conflict or state change committing " << command->request.methodLine);
+                        } else if (!core.isTimedOut(command, &db, this)) {
+                            // One of the reasons the commit failed might be because of a timeout. If that's the case,
+                            // then we skip this part since everything will be done in the method call above.
+                            SINFO("Conflict, abort, or state change committing " << command->request.methodLine);
                             if (commitConflict) {
                                 recordMetric(Metric{
                                     .name = "bedrock.multiwrite.conflicts",
@@ -1058,7 +870,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                                 // don't need to lock our next commit on this page conflict.
                                 // Plugins may define other tables on which we should not lock our next commit.
                                 if (!SStartsWith(lastConflictLocation, "journal") && (command->getPlugin() == nullptr || command->getPlugin()->shouldLockCommitPageOnConflict(lastConflictLocation))) {
-                                    lastConflictPage = db.getLastConflictPage();
+                                    lastConflictIdentifier = db.getLastConflictIdentifier();
                                 }
                             }
                         }
@@ -1067,7 +879,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                         // of this block.
                     } else if (result == BedrockCore::RESULT::SERVER_NOT_LEADING) {
                         // We won't write regardless.
-                        core.rollback();
+                        core.rollback(command->getMethodName());
 
                         // If there are no HTTPS requests, we can just re-queue this command, otherwise, we will
                         // potentially run the same HTTPS requests twice.
@@ -1081,7 +893,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                             SINFO("State changed before 'processCommand' but no HTTPS requests so retrying.");
                         }
                     } else {
-                        SERROR("processCommand (" << command->request.getVerb() << ") returned invalid result code: " << (int)result);
+                        SERROR("processCommand (" << command->request.getVerb() << ") returned invalid result code: " << (int) result);
                     }
                 }
             }
@@ -1092,6 +904,7 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                     // PostProcess if the command should run postProcess, and there have been no errors thrown thus far.
                     core.postProcessCommand(command, isBlocking);
                 }
+
                 _reply(command);
 
                 // Don't need to retry.
@@ -1104,7 +917,18 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
         if (maxRetries || _shutdownState.load() != RUNNING) {
             if (command->processCount > maxRetries) {
                 SINFO("Max retries (" << maxRetries << ") hit in worker, sending '" << command->request.methodLine << "' to blocking queue with size " << _blockingCommandQueue.size());
-                _blockingCommandQueue.push(move(command));
+                try {
+                    // BedrockBlockingCommandQueue::push() guarantees that any exception (e.g., rate
+                    // limiting) is thrown before the underlying move() into the queue occurs. This
+                    // means `command` has not been moved-from when we enter the catch block and the
+                    // unique_ptr is still valid for building the error response.
+                    _blockingCommandQueue.push(move(command));
+                } catch (const SException& e) {
+                    command->response.methodLine = e.what();
+                    command->complete = true;
+                    _reply(command);
+                    return;
+                }
                 return;
             }
         } else {
@@ -1114,18 +938,23 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
                 case 1:
                     millisecondsToWait = 10;
                     break;
+
                 case 2:
                     millisecondsToWait = 25;
                     break;
+
                 case 3:
                     millisecondsToWait = 50;
                     break;
+
                 case 4:
                     millisecondsToWait = 100;
                     break;
+
                 case 5:
                     millisecondsToWait = 250;
                     break;
+
                 default:
                     millisecondsToWait = 500;
             }
@@ -1145,7 +974,8 @@ void BedrockServer::runCommand(unique_ptr<BedrockCommand>&& _command, bool isBlo
     }
 }
 
-bool BedrockServer::_handleIfStatusOrControlCommand(unique_ptr<BedrockCommand>& command) {
+bool BedrockServer::_handleIfStatusOrControlCommand(unique_ptr<BedrockCommand>& command)
+{
     if (_isStatusCommand(command)) {
         _status(command);
         _reply(command);
@@ -1166,7 +996,8 @@ bool BedrockServer::_handleIfStatusOrControlCommand(unique_ptr<BedrockCommand>& 
     return false;
 }
 
-bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command) {
+bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command)
+{
     // Get a shared lock so that all the workers can look at this map simultaneously.
     shared_lock<decltype(_crashCommandMutex)> lock(_crashCommandMutex);
 
@@ -1184,7 +1015,6 @@ bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command) {
 
     // Look at each crash-inducing command that has the same methodLine.
     for (const STable& values : commandIt->second) {
-
         // These are all of the keys that need to match to kill this command.
         bool isMatch = true;
         for (auto& pair : values) {
@@ -1195,7 +1025,7 @@ bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command) {
 
             // See if our current command even has the blacklisted key.
             auto it = command->request.nameValueMap.find(pair.first);
-            if (it ==  command->request.nameValueMap.end()) {
+            if (it == command->request.nameValueMap.end()) {
                 // If we didn't find it, the command's not sufficiently similar, and is not blacklisted.
                 isMatch = false;
                 break;
@@ -1218,11 +1048,11 @@ bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command) {
     return false;
 }
 
-void BedrockServer::_resetServer() {
+void BedrockServer::_resetServer()
+{
     lock_guard<mutex> lock(_portMutex);
 
     _requestCount = 0;
-    _upgradeInProgress = false;
     if (_commandPortBlockReasons.size()) {
         SWARN("Clearing leftover command port blocks in resetServer (" << _commandPortBlockReasons.size() << " blocks remaining).");
         _commandPortBlockReasons.clear();
@@ -1235,8 +1065,8 @@ void BedrockServer::_resetServer() {
     _commandPortPrivate = nullptr;
     _pluginsDetached = false;
     _upgradeCompleted = false;
-    _shutdownTime = chrono::time_point<std::chrono::steady_clock>{};
-
+    _shutdownTime = chrono::time_point<chrono::steady_clock>{};
+    _blockingCommandQueue.clearRateLimits();
 
     // Tell any plugins that they can attach now
     for (auto plugin : plugins) {
@@ -1245,17 +1075,17 @@ void BedrockServer::_resetServer() {
 }
 
 BedrockServer::BedrockServer(SQLiteNodeState state, const SData& args_)
-  : SQLiteServer(), args(args_), _syncNode(nullptr), _clusterMessenger(nullptr)
-{}
+    : SQLiteServer(), args(args_), _journalDeleter(*this), _syncNode(nullptr), _configuredPriority(args.calc("-priority")), _clusterMessenger(nullptr)
+{
+}
 
 BedrockServer::BedrockServer(const SData& args_)
-  : SQLiteServer(), shutdownWhileDetached(false), args(args_), _requestCount(0),
-    _upgradeInProgress(false),
+    : SQLiteServer(), shutdownWhileDetached(false), args(args_), _journalDeleter(*this), _requestCount(0),
     _isCommandPortLikelyBlocked(false),
-    _syncLoopShouldBeRunning(true), _syncNode(nullptr), _clusterMessenger(nullptr), _shutdownState(RUNNING),
-    _multiWriteEnabled(args.test("-enableMultiWrite")), _enableConflictPageLocks(args.test("-enableConflictPageLocks")), _shouldBackup(false), _detach(args.isSet("-bootstrap")),
+    _syncLoopShouldBeRunning(true), _syncNode(nullptr), _configuredPriority(args.calc("-priority")), _clusterMessenger(nullptr), _shutdownState(RUNNING),
+    _enableConflictPageLocks(args.test("-enableConflictPageLocks")), _shouldBackup(false), _detach(args.isSet("-bootstrap")),
     _controlPort(nullptr), _commandPortPublic(nullptr), _commandPortPrivate(nullptr), _maxConflictRetries(3),
-    _lastQuorumCommandTime(STimeNow()), _pluginsDetached(false), _socketThreadNumber(0),
+    _pluginsDetached(false), _socketThreadNumber(0),
     _outstandingSocketThreads(0), _shouldBlockNewSocketThreads(false), _upgradeCompleted(false)
 {
     _version = VERSION;
@@ -1293,7 +1123,6 @@ BedrockServer::BedrockServer(const SData& args_)
     }
     SINFO("Creating BedrockServer with plugins: " << SComposeList(pluginString));
 
-    // Load metric plugins
     list<string> metricPluginNameList = SParseList(args["-metricPlugins"]);
     if (!metricPluginNameList.empty()) {
         SINFO("Loading metric plugins: " << args["-metricPlugins"]);
@@ -1303,14 +1132,8 @@ BedrockServer::BedrockServer(const SData& args_)
                 SERROR("Cannot find metric plugin '" << pluginName << "', aborting.");
             }
             shared_ptr<BedrockMetricPlugin> metricPlugin(it->second(args));
-            const string nameUpper = SToUpper(metricPlugin->getName());
-            metricPlugins.emplace(nameUpper, std::move(metricPlugin));
+            metricPlugins.emplace(SToUpper(metricPlugin->getName()), move(metricPlugin));
         }
-        list<string> metricNames;
-        for (auto& p : metricPlugins) {
-            metricNames.emplace_back(p.first);
-        }
-        SINFO("Metric plugins enabled: " << SComposeList(metricNames));
         _metricRouter = make_shared<BedrockMetricRouter>();
         for (const auto& plugin : metricPlugins) {
             _metricRouter->addPlugin(plugin.second);
@@ -1339,22 +1162,12 @@ BedrockServer::BedrockServer(const SData& args_)
         SSyslogFunc = &SSyslogSocketDirect;
     }
 
-    // Check for commands that will be forced to use QUORUM write consistency.
+    // Check for commands that will be forced to run on the blocking commit thread.
     if (args.isSet("-synchronousCommands")) {
-        list<string> syncCommands;
-        SParseList(args["-synchronousCommands"], syncCommands);
-        for (auto& command : syncCommands) {
-            _syncCommands.insert(command);
-        }
-    }
-
-    // Check for commands that can't be written by workers.
-    if (args.isSet("-blacklistedParallelCommands")) {
-        unique_lock<decltype(_blacklistedParallelCommandMutex)> lock(_blacklistedParallelCommandMutex);
-        list<string> parallelCommands;
-        SParseList(args["-blacklistedParallelCommands"], parallelCommands);
-        for (auto& command : parallelCommands) {
-            _blacklistedParallelCommands.insert(command);
+        list<string> synchronousCommands;
+        SParseList(args["-synchronousCommands"], synchronousCommands);
+        for (auto& command : synchronousCommands) {
+            _synchronousCommands.insert(command);
         }
     }
 
@@ -1371,17 +1184,23 @@ BedrockServer::BedrockServer(const SData& args_)
         SINFO("Bootstrap flag detected, starting sync node in detach mode.");
     }
 
-    // Set the quorum checkpoint, or default if not specified.
-    _quorumCheckpointSeconds = args.isSet("-quorumCheckpointSeconds") ? args.calc("-quorumCheckpointSeconds") : 60;
-
-    if (args.isSet("-dbPoolSize")){
+    if (args.isSet("-dbPoolSize")) {
         _dbPoolSize = args.calcU64("-dbPoolSize");
     } else {
-        _dbPoolSize = args.isSet("-live") ? 25'000 : 250;
+        _dbPoolSize = args.isSet("-live") ? DEFAULT_POOL_SIZE : 250;
     }
 
-    if (args.isSet("-maxSocketThreads")){
+    if (args.isSet("-maxSocketThreads")) {
         _maxSocketThreads = args.calcU64("-maxSocketThreads");
+    }
+
+    if (args.isSet("-maxOutstandingWALFrames")) {
+        const int64_t maxOutstandingWALFrames = args.calc64("-maxOutstandingWALFrames");
+        if (maxOutstandingWALFrames >= 0) {
+            _maxOutstandingWALFrames = static_cast<uint64_t>(maxOutstandingWALFrames);
+        } else {
+            SWARN("Ignoring -maxOutstandingWALFrames '" << args["-maxOutstandingWALFrames"] << "', it can't be negative.");
+        }
     }
 
     // Start the sync thread, which will start the worker threads.
@@ -1389,9 +1208,9 @@ BedrockServer::BedrockServer(const SData& args_)
     _syncThread = thread(&BedrockServer::syncWrapper, this);
 }
 
-BedrockServer::~BedrockServer() {
+BedrockServer::~BedrockServer()
+{
     SetGlobalMetricRouter(nullptr);
-
     // Shut down the sync thread, (which will shut down worker threads in turn).
     SINFO("Closing sync thread '" << _syncThreadName << "'");
     if (_syncThread.joinable()) {
@@ -1408,20 +1227,20 @@ BedrockServer::~BedrockServer() {
         delete p.second;
     }
 
-    // Stop metric plugins to allow their threads to exit promptly.
     for (auto& p : metricPlugins) {
         p.second->stop();
     }
 
     shutdownTimer.serverDestructor = chrono::steady_clock::now();
     SINFO("Shutdown timing: "
-        << "start->safeState=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.safeNodeState - shutdownTimer.shutdownStart)
-        << ", safeState->commandsComplete=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.commandsComplete - shutdownTimer.shutdownStart)
-        << ", commandsComplete->destructor=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.serverDestructor - shutdownTimer.commandsComplete)
-        << ".");
+          << "start->safeState=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.safeNodeState - shutdownTimer.shutdownStart)
+          << ", safeState->commandsComplete=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.commandsComplete - shutdownTimer.shutdownStart)
+          << ", commandsComplete->destructor=" << chrono::duration_cast<chrono::milliseconds>(shutdownTimer.serverDestructor - shutdownTimer.commandsComplete)
+          << ".");
 }
 
-bool BedrockServer::shutdownComplete() {
+bool BedrockServer::shutdownComplete()
+{
     if (_detach) {
         return shutdownWhileDetached;
     }
@@ -1430,7 +1249,8 @@ bool BedrockServer::shutdownComplete() {
     return !_syncLoopShouldBeRunning;
 }
 
-void BedrockServer::prePoll(fd_map& fdm) {
+void BedrockServer::prePoll(fd_map& fdm)
+{
     lock_guard<mutex> lock(_portMutex);
 
     // This will interrupt poll when we shut down.
@@ -1454,7 +1274,8 @@ void BedrockServer::prePoll(fd_map& fdm) {
     }
 }
 
-void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity) {
+void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity)
+{
     _notifyDone.postPoll(fdm);
 
     // NOTE: There are no sockets managed here, just ports.
@@ -1462,7 +1283,6 @@ void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity) {
     {
         lock_guard<mutex> lock(_portMutex);
         if (_commandPortBlockReasons.empty() && (getState() == SQLiteNodeState::LEADING || getState() == SQLiteNodeState::FOLLOWING) && _shutdownState.load() == RUNNING) {
-
             // Open the port
             if (!_commandPortPublic) {
                 SINFO("Ready to process commands, opening public command port on '" << args["-serverHost"] << "'");
@@ -1492,11 +1312,17 @@ void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity) {
                     // Open the port and associate it with the plugin
                     if (!alreadyOpened) {
                         SINFO("Opening port '" << portHost << "' for plugin '" << plugin.second->getName() << "'");
-                        _portPluginMap[openPort(portHost)] = plugin.second;
+                        auto port = openPort(portHost);
+                        if (port.get()) {
+                            _portPluginMap[move(port)] = plugin.second;
+                        } else {
+                            SWARN("Failed opening port '" << portHost << "' for plugin '" << plugin.second->getName() << "'");
+                        }
                     }
                 }
             }
         }
+
         if (_shutdownState.load() == RUNNING) {
             for (const auto& plugin : metricPlugins) {
                 string portHost = plugin.second->getPort();
@@ -1512,7 +1338,12 @@ void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity) {
                 }
                 if (!alreadyOpened) {
                     SINFO("Opening port '" << portHost << "' for metric plugin '" << plugin.second->getName() << "'");
-                    _metricPortPluginMap[openPort(portHost)] = plugin.second.get();
+                    auto port = openPort(portHost);
+                    if (port) {
+                        _metricPortPluginMap[move(port)] = plugin.second.get();
+                    } else {
+                        SWARN("Failed opening port '" << portHost << "' for metric plugin '" << plugin.second->getName() << "'");
+                    }
                 }
             }
         }
@@ -1562,49 +1393,98 @@ void BedrockServer::postPoll(fd_map& fdm, uint64_t& nextActivity) {
 
             // This interrupts the sync thread's poll() loop so it doesn't wait for up to an extra second to finish.
             // When it wakes up, it will begin its own shutdown.
-            _syncNode->notifyCommit();
+            if (_syncNode) {
+                _syncNode->notifyCommit();
+            }
         }
     }
 }
 
-unique_ptr<BedrockCommand> BedrockServer::getCommandFromPlugins(SData&& request) {
-    return getCommandFromPlugins(make_unique<SQLiteCommand>(move(request)));
+unique_ptr<BedrockCommand> BedrockServer::getCommandFromPlugins(SData&& request)
+{
+    auto baseCommand = make_unique<SQLiteCommand>(move(request));
+
+    // Assign the command a cluster-unique id up front, so the plugin's command constructor can rely on command.id
+    // being populated (it's moved into the constructed command before that command's constructor body runs). An
+    // escalated command carries its originating id in the request's ID header, so we reuse that; otherwise we mint a
+    // new one. The id is stored only on the command object, never written back into the request, so it can't leak into
+    // request logging or into commands that build crash fingerprints from their request headers.
+    const string commandID = baseCommand->request.isSet("ID") ? baseCommand->request["ID"] : generateCommandID();
+    baseCommand->id = commandID;
+
+    auto command = getCommandFromPlugins(move(baseCommand));
+
+    // A plugin may return a freshly-built command rather than the base we passed in (e.g. an error command created
+    // when a command's constructor throws), so make sure the returned command carries the id regardless.
+    command->id = commandID;
+    return command;
 }
 
-unique_ptr<BedrockCommand> BedrockServer::getCommandFromPlugins(unique_ptr<SQLiteCommand>&& baseCommand) {
-    for (auto pair : plugins) {
-
-        // This is a bit weird to avoid changing this signature in all the plugins. It would be more straightforward if
-        // the plugins just accepted a `unique_ptr<SQLiteCommand>&&`, but this still works.
-        auto command = pair.second->getCommand(move(*baseCommand));
-        if (command) {
-            SDEBUG("Plugin " << pair.first << " handling command " << command->request.methodLine);
-            return command;
+unique_ptr<BedrockCommand> BedrockServer::getCommandFromPlugins(unique_ptr<SQLiteCommand>&& baseCommand)
+{
+    try {
+        for (auto pair : plugins) {
+            // This is a bit weird to avoid changing this signature in all the plugins. It would be more straightforward if
+            // the plugins just accepted a `unique_ptr<SQLiteCommand>&&`, but this still works.
+            auto command = pair.second->getCommand(move(*baseCommand));
+            if (command) {
+                SDEBUG("Plugin " << pair.first << " handling command " << command->request.methodLine);
+                return command;
+            }
         }
+    } catch (const SException& e) {
+        SWARN("ENSURE_BUGBOT Command constructor failed with error: "s + e.what() + ", on command: " + baseCommand->request.methodLine);
+        auto errorCommand = make_unique<BedrockCommand>(SQLiteCommand(), nullptr);
+        errorCommand->complete = true;
+        errorCommand->response.methodLine = e.what();
+        if (!e.headers.empty()) {
+            errorCommand->response.nameValueMap = e.headers;
+        }
+        if (!e.body.empty()) {
+            errorCommand->response.content = e.body;
+        }
+        return errorCommand;
+    } catch (const exception& e) {
+        SWARN("ENSURE_BUGBOT Command constructor failed with error: "s + e.what() + ", on command: " + baseCommand->request.methodLine);
+        auto errorCommand = make_unique<BedrockCommand>(SQLiteCommand(), nullptr);
+        errorCommand->complete = true;
+        errorCommand->response.methodLine = "500 Internal server error";
+        return errorCommand;
+    } catch (...) {
+        SWARN("ENSURE_BUGBOT Command constructor failed with error: UNKNOWN, on command: " + baseCommand->request.methodLine);
+        auto errorCommand = make_unique<BedrockCommand>(SQLiteCommand(), nullptr);
+        errorCommand->complete = true;
+        errorCommand->response.methodLine = "500 Internal server error";
+        return errorCommand;
     }
 
     // Same weirdness as above, but for default commands.
     return make_unique<BedrockCommand>(move(*baseCommand), nullptr);
 }
 
-void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
+void BedrockServer::_reply(unique_ptr<BedrockCommand>& command)
+{
+    // Some control commands like Status go through a different flow where its SAUTOPREFIX scope has already closed, so we re-set it here so it handles those commands properly.
+    SAUTOPREFIX(command->request);
+
     // Finalize timing info even for commands we won't respond to (this makes this data available in logs).
     command->finalizeTimingInfo();
 
     const string commandName = MetricCommandName(command->request);
     auto emitTiming = [&](const string& name, const string& phase, uint64_t us) {
-        if (us) {
-            vector<pair<string, string>> tags = {{"command", commandName}};
-            if (!phase.empty()) {
-                tags.emplace_back("phase", phase);
-            }
-            recordMetric(Metric{
-                .name = name,
-                .type = MetricType::Timing,
-                .value = us / 1000.0,
-                .tags = move(tags),
-            });
+        if (!us) {
+            return;
         }
+        vector<pair<string, string>> tags = {{"command", commandName}};
+        if (!phase.empty()) {
+            tags.emplace_back("phase", phase);
+        }
+        recordMetric(Metric{
+            .name = name,
+            .type = MetricType::Timing,
+            .value = us / 1000.0,
+            .tags = move(tags),
+        });
     };
 
     struct TimingMetricSpec {
@@ -1619,28 +1499,27 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
         {"postProcessTime", "bedrock.request.phase.duration", "post_process"},
         {"unaccountedTime", "bedrock.request.phase.duration", "unaccounted"},
         {"commitWorkerTime", "bedrock.request.phase.duration", "commit_worker"},
-        {"commitSyncTime", "bedrock.request.phase.duration", "commit_sync"},
         {"queueWorkerTime", "bedrock.request.phase.duration", "queue_worker"},
-        {"queueSyncTime", "bedrock.request.phase.duration", "queue_sync"},
         {"queueBlockingTime", "bedrock.request.phase.duration", "queue_blocking"},
         {"queuePageLockTime", "bedrock.request.phase.duration", "queue_page_lock"},
-        {"escalationTime", "bedrock.request.phase.duration", "escalation"},
+        {"commandThreadTime", "bedrock.request.phase.duration", "command_thread"},
+        {"dbHandleTime", "bedrock.request.phase.duration", "db_handle"},
         {"blockingCommitPrePeekTime", "bedrock.request.blocking_commit_phase.duration", "pre_peek"},
         {"blockingCommitPeekTime", "bedrock.request.blocking_commit_phase.duration", "peek"},
         {"blockingCommitProcessTime", "bedrock.request.blocking_commit_phase.duration", "process"},
         {"blockingCommitPostProcessTime", "bedrock.request.blocking_commit_phase.duration", "post_process"},
         {"blockingCommitCommitTime", "bedrock.request.blocking_commit_phase.duration", "commit"},
+        {"upstreamPrePeekTime", "bedrock.upstream_request.phase.duration", "pre_peek"},
         {"upstreamPeekTime", "bedrock.upstream_request.phase.duration", "peek"},
         {"upstreamProcessTime", "bedrock.upstream_request.phase.duration", "process"},
-        {"upstreamUnaccountedTime", "bedrock.upstream_request.phase.duration", "unaccounted"},
-        {"upstreamPrePeekTime", "bedrock.upstream_request.phase.duration", "pre_peek"},
         {"upstreamPostProcessTime", "bedrock.upstream_request.phase.duration", "post_process"},
+        {"upstreamUnaccountedTime", "bedrock.upstream_request.phase.duration", "unaccounted"},
         {"upstreamCommitWorkerTime", "bedrock.upstream_request.phase.duration", "commit_worker"},
-        {"upstreamCommitSyncTime", "bedrock.upstream_request.phase.duration", "commit_sync"},
         {"upstreamQueueWorkerTime", "bedrock.upstream_request.phase.duration", "queue_worker"},
-        {"upstreamQueueSyncTime", "bedrock.upstream_request.phase.duration", "queue_sync"},
         {"upstreamQueueBlockingTime", "bedrock.upstream_request.phase.duration", "queue_blocking"},
         {"upstreamQueuePageLockTime", "bedrock.upstream_request.phase.duration", "queue_page_lock"},
+        {"upstreamCommandThreadTime", "bedrock.upstream_request.phase.duration", "command_thread"},
+        {"upstreamDbHandleTime", "bedrock.upstream_request.phase.duration", "db_handle"},
         {"upstreamBlockingCommitPrePeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_pre_peek"},
         {"upstreamBlockingCommitPeekTime", "bedrock.upstream_request.phase.duration", "blocking_commit_peek"},
         {"upstreamBlockingCommitProcessTime", "bedrock.upstream_request.phase.duration", "blocking_commit_process"},
@@ -1668,7 +1547,7 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
             recordMetric(Metric{
                 .name = "bedrock.request.phase.executions",
                 .type = MetricType::Counter,
-                .value = (double)metric.count,
+                .value = (double) metric.count,
                 .tags = {{"command", commandName}, {"phase", metric.phase}},
             });
         }
@@ -1731,8 +1610,8 @@ void BedrockServer::_reply(unique_ptr<BedrockCommand>& command) {
     }
 }
 
-
-void BedrockServer::blockCommandPort(const string& reason) {
+void BedrockServer::blockCommandPort(const string& reason)
+{
     lock_guard<mutex> lock(_portMutex);
     _commandPortBlockReasons.insert(reason);
     _isCommandPortLikelyBlocked = true;
@@ -1743,21 +1622,28 @@ void BedrockServer::blockCommandPort(const string& reason) {
     SINFO("Blocking command port due to: " << reason << (_commandPortBlockReasons.size() > 1 ? " (already blocked)" : "") << ".");
 }
 
-void BedrockServer::unblockCommandPort(const string& reason) {
+void BedrockServer::unblockCommandPort(const string& reason)
+{
     lock_guard<mutex> lock(_portMutex);
     auto it = _commandPortBlockReasons.find(reason);
     if (it == _commandPortBlockReasons.end()) {
         SWARN("Tried to remove command port block because: " << reason << ", but it wasn't blocked for that reason!");
     } else {
         _commandPortBlockReasons.erase(it);
-        SINFO("Removing command port block due to: " <<  reason << (_commandPortBlockReasons.size() > 0 ? " (blocks remaining)" : "") << ".");
+        SINFO("Removing command port block due to: " << reason << (_commandPortBlockReasons.size() > 0 ? " (blocks remaining)" : "") << ".");
     }
     if (_commandPortBlockReasons.empty()) {
         _isCommandPortLikelyBlocked = false;
     }
 }
 
-void BedrockServer::suppressCommandPort(const string& reason, bool suppress, bool manualOverride) {
+bool BedrockServer::isCommandPortBlocked() const
+{
+    return _isCommandPortLikelyBlocked;
+}
+
+void BedrockServer::suppressCommandPort(const string& reason, bool suppress, bool manualOverride)
+{
     if (suppress) {
         blockCommandPort("LEGACY_" + reason);
     } else {
@@ -1765,28 +1651,34 @@ void BedrockServer::suppressCommandPort(const string& reason, bool suppress, boo
     }
 }
 
-bool BedrockServer::_isStatusCommand(const unique_ptr<BedrockCommand>& command) {
-    if (SIEquals(command->request.methodLine, STATUS_IS_FOLLOWER)       ||
+bool BedrockServer::_isStatusCommand(const unique_ptr<BedrockCommand>& command)
+{
+    if (SIEquals(command->request.methodLine, STATUS_IS_FOLLOWER) ||
         SIEquals(command->request.methodLine, STATUS_HANDLING_COMMANDS) ||
-        SIEquals(command->request.methodLine, STATUS_PING)              ||
-        SIEquals(command->request.methodLine, STATUS_STATUS)            ||
-        SIEquals(command->request.methodLine, STATUS_BLACKLIST)         ||
-        SIEquals(command->request.methodLine, STATUS_MULTIWRITE)) {
+        SIEquals(command->request.methodLine, STATUS_PING) ||
+        SIEquals(command->request.methodLine, STATUS_STATUS)) {
         return true;
     }
     return false;
 }
 
-list<STable> BedrockServer::getPeerInfo() {
+list<STable> BedrockServer::getPeerInfo()
+{
     list<STable> peerData;
     auto _syncNodeCopy = atomic_load(&_syncNode);
     if (_syncNodeCopy) {
-        peerData =  _syncNodeCopy->getPeerInfo();
+        peerData = _syncNodeCopy->getPeerInfo();
     }
     return peerData;
 }
 
-void BedrockServer::setDetach(bool detach) {
+const string& BedrockServer::getVersion() const
+{
+    return _version;
+}
+
+void BedrockServer::setDetach(bool detach)
+{
     if (detach) {
         _beginShutdown("Detach", true);
     } else {
@@ -1794,16 +1686,32 @@ void BedrockServer::setDetach(bool detach) {
     }
 }
 
-bool BedrockServer::isDetached() {
+bool BedrockServer::isDetached()
+{
     return _detach && !_syncLoopShouldBeRunning && _pluginsDetached;
 }
 
-bool BedrockServer::isUpgradeComplete() {
-    return _upgradeCompleted;
+bool BedrockServer::dbReadyToHandleRequests()
+{
+    auto state = getState();
+    if (state == SQLiteNodeState::FOLLOWING) {
+        // If we are following someone else is in charge of upgrades, we can serve requests.
+        return true;
+    }
+    if (state == SQLiteNodeState::LEADING || state == SQLiteNodeState::STANDINGDOWN) {
+        // We are upgraded if we have ever completed an upgrade (including via no-op).
+        // If we have not yet completed an upgrade (the first thing we do when first going LEADING), we need
+        // to do that before we're ready to serve requests.
+        return _upgradeCompleted;
+    }
+
+    // In any other state, we aren't ready.
+    return false;
 }
 
-void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
-    const SData& request  = command->request;
+void BedrockServer::_status(unique_ptr<BedrockCommand>& command)
+{
+    const SData& request = command->request;
     SData& response = command->response;
 
     // We'll return whether or not this server is following.
@@ -1820,7 +1728,14 @@ void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
     } else if (SIEquals(request.methodLine, STATUS_HANDLING_COMMANDS)) {
         // This is similar to the above check, and is used for letting HAProxy load-balance commands.
 
-        if (_version != _leaderVersion.load()) {
+        const string leaderVersion = _leaderVersion.load();
+        if (_shouldBackup) {
+            response.methodLine = "HTTP/1.1 503 Backup In Progress";
+        } else if (_detach) {
+            response.methodLine = "HTTP/1.1 503 Detached";
+        } else if (!leaderVersion.empty() && _version != leaderVersion) {
+            // Only a genuine mismatch when the leader's version is known. While SYNCHRONIZING/SEARCHING the leader
+            // version is empty, so fall through to the state-based check below to report the accurate state.
             response.methodLine = "HTTP/1.1 500 Mismatched version. Version=" + _version;
         } else {
             string method = "HTTP/1.1 ";
@@ -1833,12 +1748,10 @@ void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
             response.methodLine = method + " " + SQLiteNode::stateName(getState());
         }
     }
-
     // All a ping message requires is some response.
     else if (SIEquals(request.methodLine, STATUS_PING)) {
         response.methodLine = "200 OK";
     }
-
     // This collects the current state of the server, which also includes some state from the underlying SQLiteNode.
     else if (SIEquals(request.methodLine, STATUS_STATUS)) {
         STable content;
@@ -1880,11 +1793,8 @@ void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
             content["crashCommandList"] = SComposeJSONArray(crashCommandListArray);
         }
 
-        // On leader, return the current multi-write blacklists.
-        if (getState() == SQLiteNodeState::LEADING) {
-            // Both of these need to be in the correct state for multi-write to be enabled.
-            content["multiWriteEnabled"] = _multiWriteEnabled ? "true" : "false";
-            content["multiWriteManualBlacklist"] = SComposeJSONArray(_blacklistedParallelCommands);
+        for (auto& p : _blockingCommandQueue.getState()) {
+            content[p.first] = p.second;
         }
 
         // Coalesce all of the peer data into one value to return or return
@@ -1899,16 +1809,10 @@ void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
             lock_guard<mutex> lock(_portMutex);
             content["commandPortBlockReasons"] = SComposeJSONArray(_commandPortBlockReasons);
         }
+        content["maxOutstandingWALFrames"] = to_string(_maxOutstandingWALFrames.load());
 
-        // We can use the `each` functionality to pass a lambda that will grab each method line in
-        // `_syncNodeQueuedCommands`.
-        list<string> syncNodeQueuedMethods;
-        _syncNodeQueuedCommands.each([&syncNodeQueuedMethods](auto& item){
-            syncNodeQueuedMethods.push_back(item->request.methodLine);
-        });
-        content["peerList"]                    = SComposeJSONArray(peerList);
-        content["queuedCommandList"]           = SComposeJSONArray(_commandQueue.getRequestMethodLines());
-        content["syncThreadQueuedCommandList"] = SComposeJSONArray(syncNodeQueuedMethods);
+        content["peerList"] = SComposeJSONArray(peerList);
+        content["queuedCommandList"] = SComposeJSONArray(_commandQueue.getRequestMethodLines());
 
         auto _syncNodeCopy = atomic_load(&_syncNode);
         if (_syncNodeCopy) {
@@ -1922,69 +1826,64 @@ void BedrockServer::_status(unique_ptr<BedrockCommand>& command) {
             content["syncNodeAvailable"] = "false";
         }
 
+        auto dbPoolCopy = getDBPool();
+        if (dbPoolCopy) {
+            SQLiteScopedHandle dbScope(*dbPoolCopy, dbPoolCopy->getIndex());
+            SQLite& db = dbScope.db();
+            SQResult freelistResult, pageCountResult;
+            db.read("PRAGMA freelist_count;", freelistResult);
+            if (!freelistResult.empty()) {
+                content["freelistCount"] = freelistResult[0][0];
+            }
+            db.read("PRAGMA page_count;", pageCountResult);
+            if (!pageCountResult.empty()) {
+                content["pageCount"] = pageCountResult[0][0];
+            }
+        }
+
         // Done, compose the response.
         response.methodLine = "200 OK";
         response.content = SComposeJSONObject(content);
     }
-
-    else if (SIEquals(request.methodLine, STATUS_BLACKLIST)) {
-        unique_lock<decltype(_blacklistedParallelCommandMutex)> lock(_blacklistedParallelCommandMutex);
-
-        // Return the old list. We can check the list by not passing the "Commands" param.
-        STable content;
-        content["oldCommandBlacklist"] = SComposeList(_blacklistedParallelCommands);
-
-        // If the Commands param is set, parse it and update our value.
-        if (request.isSet("Commands")) {
-            _blacklistedParallelCommands.clear();
-            list<string> parallelCommands;
-            SParseList(request["Commands"], parallelCommands);
-            for (auto& command : parallelCommands) {
-                _blacklistedParallelCommands.insert(command);
-            }
-        }
-
-        // Prepare the command to respond to the caller.
-        response.methodLine = "200 OK";
-        response.content = SComposeJSONObject(content);
-    } else if (SIEquals(request.methodLine, STATUS_MULTIWRITE)) {
-        if (request.isSet("Enable")) {
-            _multiWriteEnabled.store(request.test("Enable"));
-            response.methodLine = "200 OK";
-        } else {
-            response.methodLine = "500 Must Specify 'Enable'";
-        }
-    }
 }
 
-bool BedrockServer::_isControlCommand(const unique_ptr<BedrockCommand>& command) {
-    if (SIEquals(command->request.methodLine, "BeginBackup")            ||
-        SIEquals(command->request.methodLine, "SuppressCommandPort")    ||
-        SIEquals(command->request.methodLine, "ClearCommandPort")       ||
-        SIEquals(command->request.methodLine, "ClearCrashCommands")     ||
-        SIEquals(command->request.methodLine, "ConflictReport")         ||
-        SIEquals(command->request.methodLine, "Detach")                 ||
-        SIEquals(command->request.methodLine, "Attach")                 ||
-        SIEquals(command->request.methodLine, "SetConflictParams")      ||
-        SIEquals(command->request.methodLine, "SetConflictPageLocks")   ||
-        SIEquals(command->request.methodLine, "EnableSQLTracing")       ||
-        SIEquals(command->request.methodLine, "BlockWrites")            ||
-        SIEquals(command->request.methodLine, "UnblockWrites")          ||
-        SIEquals(command->request.methodLine, "SetMaxSocketThreads")    ||
+bool BedrockServer::_isControlCommand(const unique_ptr<BedrockCommand>& command)
+{
+    if (SIEquals(command->request.methodLine, "BeginBackup") ||
+        SIEquals(command->request.methodLine, "SuppressCommandPort") ||
+        SIEquals(command->request.methodLine, "ClearCommandPort") ||
+        SIEquals(command->request.methodLine, "ClearCrashCommands") ||
+        SIEquals(command->request.methodLine, "ConflictReport") ||
+        SIEquals(command->request.methodLine, "Detach") ||
+        SIEquals(command->request.methodLine, "Attach") ||
+        SIEquals(command->request.methodLine, "SetConflictParams") ||
+        SIEquals(command->request.methodLine, "SetConflictPageLocks") ||
+        SIEquals(command->request.methodLine, "EnableSQLTracing") ||
+        SIEquals(command->request.methodLine, "SetJournalDeleter") ||
+        SIEquals(command->request.methodLine, "BlockWrites") ||
+        SIEquals(command->request.methodLine, "UnblockWrites") ||
+        SIEquals(command->request.methodLine, "SetMaxSocketThreads") ||
+        SIEquals(command->request.methodLine, "SetMaxOutstandingWALFrames") ||
+        SIEquals(command->request.methodLine, "SetBlockingQueueTimeRateLimit") ||
+        SIEquals(command->request.methodLine, "ClearBlockingQueue") ||
+        SIEquals(command->request.methodLine, "SetPriority") ||
+        SIEquals(command->request.methodLine, "GetCommitHash") ||
         SIEquals(command->request.methodLine, "CRASH_COMMAND")
-        ) {
+    ) {
         return true;
     }
     return false;
 }
 
-bool BedrockServer::_isNonSecureControlCommand(const unique_ptr<BedrockCommand>& command) {
+bool BedrockServer::_isNonSecureControlCommand(const unique_ptr<BedrockCommand>& command)
+{
     // A list of non-secure control commands that can be run from another host
     // TODO: Have some other way to specify privileged commands that can be
     // sent from other nodes on the private command port.
     return SIEquals(command->request.methodLine, "SuppressCommandPort") ||
-        SIEquals(command->request.methodLine, "ClearCommandPort") ||
-        SIEquals(command->request.methodLine, "CRASH_COMMAND");
+           SIEquals(command->request.methodLine, "ClearCommandPort") ||
+           SIEquals(command->request.methodLine, "GetCommitHash") ||
+           SIEquals(command->request.methodLine, "CRASH_COMMAND");
 }
 
 // State management for blocking writes to the DB.
@@ -1992,7 +1891,8 @@ mutex __quiesceLock;
 atomic<bool> __quiesceShouldUnlock(false);
 thread* __quiesceThread = nullptr;
 
-void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
+void BedrockServer::_control(unique_ptr<BedrockCommand>& command)
+{
     SINFO("Received control command: " << command->request.methodLine);
     SData& response = command->response;
     string reason = "MANUAL";
@@ -2040,6 +1940,32 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
             _syncLoopShouldBeRunning = true;
             _detach = false;
         }
+    } else if (SIEquals(command->request.methodLine, "SetJournalDeleter")) {
+        // Zero pauses trimming, but SQLite reads a negative limit as no limit at all, which would delete a whole
+        // journal table in one transaction.
+        const int64_t batchSize = command->request.calc64("batchSize");
+        if (command->request.isSet("batchSize") && batchSize < 0) {
+            response.methodLine = "400 batchSize can't be negative";
+            return;
+        }
+
+        response["oldEnabled"] = BedrockJournalDeleter::enableDeleterThread ? "true" : "false";
+        response["oldBatchSize"] = to_string(BedrockJournalDeleter::deleterBatchSize.load());
+        if (command->request.isSet("batchSize")) {
+            BedrockJournalDeleter::deleterBatchSize.store(batchSize);
+        }
+        if (command->request.isSet("enable")) {
+            BedrockJournalDeleter::enableDeleterThread.store(command->request.test("enable"));
+
+            // The thread otherwise only starts with the sync loop, and only stops on shutdown.
+            if (BedrockJournalDeleter::enableDeleterThread) {
+                _journalDeleter.start();
+            } else {
+                _journalDeleter.stop();
+            }
+        }
+        response["newEnabled"] = BedrockJournalDeleter::enableDeleterThread ? "true" : "false";
+        response["newBatchSize"] = to_string(BedrockJournalDeleter::deleterBatchSize.load());
     } else if (SIEquals(command->request.methodLine, "EnableSQLTracing")) {
         response["oldValue"] = SQLite::enableTrace ? "true" : "false";
         if (command->request.isSet("enable")) {
@@ -2047,23 +1973,22 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
             response["newValue"] = SQLite::enableTrace ? "true" : "false";
         }
     } else if (SIEquals(command->request.methodLine, "CRASH_COMMAND")) {
-        SData request;
-        request.deserialize(command->request.content);
-        if (request.empty()) {
-            SINFO("Got CRASH_COMMAND with malformed command body. Is someone running this by hand? Nothing to blacklist.");
-            return;
+        _handleCrashCommand(command->request);
+    } else if (SIEquals(command->request.methodLine, "ClearBlockingQueue")) {
+        auto commands = _blockingCommandQueue.getAll();
+        list<string> methodLines;
+        for (const auto& cmd : commands) {
+            methodLines.push_back(cmd->request.methodLine);
         }
-
-        // Take a unique lock so nobody else can read from this table while we update it.
-        unique_lock<decltype(_crashCommandMutex)> lock(_crashCommandMutex);
-
-        // Add the blacklisted command to the map.
-        _crashCommands[request.methodLine].insert(request.nameValueMap);
-        size_t totalCount = 0;
-        for (const auto& s : _crashCommands) {
-            totalCount += s.second.size();
+        SINFO("ClearBlockingQueue: failing " << commands.size() << " commands: " << SComposeList(methodLines));
+        for (auto& cmd : commands) {
+            cmd->response.methodLine = "503 Service Unavailable";
+            cmd->complete = true;
+            _reply(cmd);
         }
-        SALERT("Blacklisting command (now have " << totalCount << " blacklisted commands): " << request.serialize());
+        // `getAll` bypasses `_dequeue`, so reset identifier counts to match the now-empty queue.
+        _blockingCommandQueue.clearRateLimits();
+        response["flushedCount"] = to_string(commands.size());
     } else if (SIEquals(command->request.methodLine, "SetConflictParams")) {
         int64_t maxConflictRetries = command->request.calc64("MaxConflictRetries");
         if (maxConflictRetries >= 0) {
@@ -2073,6 +1998,66 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
         }
     } else if (SIEquals(command->request.methodLine, "SetConflictPageLocks")) {
         _enableConflictPageLocks = command->request.test("enable");
+    } else if (SIEquals(command->request.methodLine, "SetBlockingQueueTimeRateLimit")) {
+        if (command->request.isSet("windowMS")) {
+            int64_t windowMS = command->request.calc64("windowMS");
+            if (windowMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setSharedRateLimiterWindow(static_cast<uint64_t>(windowMS) * 1000);
+                response["previousBlockingQueueWindowMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue rate limit window to " << windowMS << "ms");
+            }
+        }
+        if (command->request.isSet("identifierThresholdMS")) {
+            int64_t thresholdMS = command->request.calc64("identifierThresholdMS");
+            if (thresholdMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setBlockingIdentifierThreshold(static_cast<uint64_t>(thresholdMS) * 1000);
+                response["previousBlockingQueueIdentifierThresholdMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue identifier threshold to " << thresholdMS << "ms");
+            }
+        }
+        if (command->request.isSet("commandThresholdMS")) {
+            int64_t thresholdMS = command->request.calc64("commandThresholdMS");
+            if (thresholdMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setBlockingCommandThreshold(static_cast<uint64_t>(thresholdMS) * 1000);
+                response["previousBlockingQueueCommandThresholdMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue command threshold to " << thresholdMS << "ms");
+            }
+        }
+        if (command->request.isSet("blockDurationMS")) {
+            int64_t durationMS = command->request.calc64("blockDurationMS");
+            if (durationMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setSharedRateLimiterBlockDuration(static_cast<uint64_t>(durationMS) * 1000);
+                response["previousBlockingQueueBlockDurationMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue block duration to " << durationMS << "ms");
+            }
+        }
+        if (command->request.isSet("globalRateLimiterWindowMS")) {
+            int64_t windowMS = command->request.calc64("globalRateLimiterWindowMS");
+            if (windowMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setGlobalRateLimiterWindow(static_cast<uint64_t>(windowMS) * 1000);
+                response["previousGlobalRateLimiterWindowMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue global rate limiter window to " << windowMS << "ms");
+            }
+        }
+        if (command->request.isSet("globalRateLimiterThresholdMS")) {
+            int64_t thresholdMS = command->request.calc64("globalRateLimiterThresholdMS");
+            if (thresholdMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setGlobalRateLimiterThreshold(static_cast<uint64_t>(thresholdMS) * 1000);
+                response["previousGlobalRateLimiterThresholdMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue global rate limiter threshold to " << thresholdMS << "ms");
+            }
+        }
+        if (command->request.isSet("globalRateLimiterBlockDurationMS")) {
+            int64_t durationMS = command->request.calc64("globalRateLimiterBlockDurationMS");
+            if (durationMS >= 0) {
+                uint64_t previousUS = _blockingCommandQueue.setGlobalRateLimiterBlockDuration(static_cast<uint64_t>(durationMS) * 1000);
+                response["previousGlobalRateLimiterBlockDurationMS"] = to_string(previousUS / 1000);
+                SINFO("Setting blocking queue global rate limiter block duration to " << durationMS << "ms");
+            }
+        }
+        if (command->request.test("ClearBlocks")) {
+            _blockingCommandQueue.clearRateLimits();
+        }
     } else if (SIEquals(command->request.methodLine, "BlockWrites")) {
         atomic<bool> locked(false);
         lock_guard lock(__quiesceLock);
@@ -2080,9 +2065,9 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
             response.methodLine = "400 Already Blocked";
         } else {
             __quiesceThread = new thread([&]() {
-                shared_ptr<SQLitePool> dbPoolCopy = _dbPool;
+                shared_ptr<SQLitePool> dbPoolCopy = getDBPool();
                 if (dbPoolCopy) {
-                    SQLiteScopedHandle dbScope(*_dbPool, _dbPool->getIndex());
+                    SQLiteScopedHandle dbScope(*dbPoolCopy, dbPoolCopy->getIndex());
                     SQLite& db = dbScope.db();
                     SINFO("[quiesce] Exclusive locking DB");
                     db.exclusiveLockDB();
@@ -2131,32 +2116,111 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command) {
         } else {
             response.methodLine = "401 Don't Use Zero";
         }
+    } else if (SIEquals(command->request.methodLine, "SetMaxOutstandingWALFrames")) {
+        const int64_t newMax = command->request.calc64("maxOutstandingWALFrames");
+        if (!command->request.isSet("maxOutstandingWALFrames")) {
+            response.methodLine = "400 Missing maxOutstandingWALFrames";
+        } else if (newMax < 0) {
+            response.methodLine = "400 maxOutstandingWALFrames can't be negative";
+        } else {
+            const uint64_t oldMax = _maxOutstandingWALFrames.exchange(static_cast<uint64_t>(newMax));
+            SINFO("Setting _maxOutstandingWALFrames to " << newMax << " from " << oldMax);
+            response["oldMaxOutstandingWALFrames"] = to_string(oldMax);
+            response["newMaxOutstandingWALFrames"] = to_string(newMax);
+        }
+    } else if (SIEquals(command->request.methodLine, "SetPriority")) {
+        if (!command->request.isSet("priority")) {
+            response.methodLine = "400 Missing priority";
+        } else {
+            int64_t newPriority = command->request.calc64("priority");
+            auto _syncNodeCopy = atomic_load(&_syncNode);
+            // Priority 1 is reserved for shutdown.
+            if (newPriority < 0 || newPriority == 1) {
+                response.methodLine = "400 Invalid priority";
+            } else if (!_syncNodeCopy) {
+                response.methodLine = "500 No sync node";
+            } else {
+                try {
+                    int oldPriority = _syncNodeCopy->setPriority(newPriority);
+                    response["oldPriority"] = to_string(oldPriority);
+                    response["newPriority"] = to_string(newPriority);
+                    response.methodLine = "200 OK";
+                } catch (const SException& e) {
+                    response.methodLine = e.what();
+                }
+            }
+        }
+    } else if (SIEquals(command->request.methodLine, "GetCommitHash")) {
+        if (!command->request.isSet("commitCount")) {
+            response.methodLine = "400 Missing commitCount";
+        } else {
+            // Journal IDs start at 1, so 0 (which is also what we get for anything unparseable) is never valid.
+            uint64_t commitCount = command->request.calcU64("commitCount");
+            shared_ptr<SQLitePool> dbPoolCopy = getDBPool();
+            if (!commitCount) {
+                response.methodLine = "400 Invalid commitCount";
+            } else if (!dbPoolCopy) {
+                response.methodLine = "500 No database";
+            } else {
+                SQLiteScopedHandle dbScope(*dbPoolCopy, dbPoolCopy->getIndex());
+                string hash;
+                if (dbScope.db().getCommit(commitCount, nullptr, &hash)) {
+                    response["commitCount"] = to_string(commitCount);
+                    response["hash"] = hash;
+                } else {
+                    response.methodLine = "404 Commit not found";
+                }
+            }
+        }
     }
 }
 
-bool BedrockServer::_upgradeDB(SQLite& db) {
+SData BedrockServer::BedrockServerUpgradeCommand::_buildRequest()
+{
+    SData request("UpgradeDB");
+
+    // Nobody is waiting on a response to this, the sync thread learns that it finished from `destructionCallback`.
+    request["Connection"] = "forget";
+
+    return request;
+}
+
+BedrockServer::BedrockServerUpgradeCommand::BedrockServerUpgradeCommand(BedrockServer& server)
+    : BedrockCommand(SQLiteCommand(_buildRequest()), nullptr), _server(server)
+{
+    // Schema changes run in an exclusive transaction, which otherwise gets the five second budget that any command
+    // not named in `-synchronousCommands` gets. Take the twenty seconds those commands get instead.
+    isSynchronous = true;
+}
+
+bool BedrockServer::BedrockServerUpgradeCommand::peek(SQLite& db)
+{
+    return false;
+}
+
+void BedrockServer::BedrockServerUpgradeCommand::process(SQLite& db)
+{
     // These all get conglomerated into one big query.
     try {
-        db.beginTransaction(SQLite::TRANSACTION_TYPE::EXCLUSIVE);
-        for (auto plugin : plugins) {
+        for (auto plugin : _server.plugins) {
             plugin.second->upgradeDatabase(db);
         }
-        if (db.getUncommittedQuery().empty()) {
-            db.rollback();
-        }
     } catch (const system_error& e) {
-        SWARN("Caught system_error in _upgradeDB, code: " << e.code() << ", message: " << e.what());
+        SWARN("Caught system_error upgrading DB, code: " << e.code() << ", message: " << e.what());
         throw;
     }
     SINFO("Finished running DB upgrade.");
-    return !db.getUncommittedQuery().empty();
 }
 
-void BedrockServer::_beginShutdown(const string& reason, bool detach) {
+void BedrockServer::_beginShutdown(const string& reason, bool detach)
+{
     if (_shutdownState.load() == RUNNING) {
         _detach = detach;
         // Begin a graceful shutdown; close our port
         SINFO("Beginning graceful shutdown due to '" << reason << "', closing command port on '" << args["-serverHost"] << "'.");
+        if (args.isSet("-testShutdownReasonFile")) {
+            SFileSave(args["-testShutdownReasonFile"], reason);
+        }
         shutdownTimer.shutdownStart = chrono::steady_clock::now();
         if (getState() != SQLiteNodeState::LEADING && getState() != SQLiteNodeState::STANDINGDOWN) {
             shutdownTimer.safeNodeState = shutdownTimer.shutdownStart;
@@ -2200,55 +2264,109 @@ void BedrockServer::_beginShutdown(const string& reason, bool detach) {
     }
 }
 
-bool BedrockServer::shouldBackup() {
+bool BedrockServer::shouldBackup()
+{
     return _shouldBackup;
 }
 
-SData BedrockServer::_generateCrashMessage(const unique_ptr<BedrockCommand>& command) {
+void BedrockServer::_handleCrashCommand(const SData& message)
+{
+    SData request;
+    request.deserialize(message.content);
+    if (request.empty()) {
+        SINFO("Got CRASH_COMMAND with malformed command body. Is someone running this by hand? Nothing to blacklist.");
+        return;
+    }
+
+    // Take a unique lock so nobody else can read from this table while we update it.
+    unique_lock<decltype(_crashCommandMutex)> lock(_crashCommandMutex);
+
+    // Strip Content-Length before storing to prevent the same identifiers from being stored twice.
+    request.nameValueMap.erase("Content-Length");
+
+    _crashCommands[request.methodLine].insert(request.nameValueMap);
+    size_t totalCount = 0;
+    for (const auto& s : _crashCommands) {
+        totalCount += s.second.size();
+    }
+    SALERT("Blacklisting command (now have " << totalCount << " blacklisted commands): " << request.serialize());
+}
+
+SData BedrockServer::_generateCrashMessage(const unique_ptr<BedrockCommand>& command)
+{
     SHMMM("Generating CRASH_COMMAND command for " << command->request.methodLine);
     SData message("CRASH_COMMAND");
     SData subMessage(command->request.methodLine);
     for (auto& pair : command->crashIdentifyingValues) {
         subMessage.emplace(pair);
     }
+    message["timeout"] = "5000";
     message.content = subMessage.serialize();
     return message;
 }
 
-void BedrockServer::broadcastCommand(const SData& command) {
-    auto _clusterMessengerCopy = _clusterMessenger;
+void BedrockServer::broadcastCommand(const SData& command, const string& peerName)
+{
+    auto _clusterMessengerCopy = atomic_load(&_clusterMessenger);
     if (!_clusterMessengerCopy) {
         SINFO("Failed to broadcast command " << command.methodLine << " to all nodes, cluster messenger does not exist.");
         return;
     }
 
-    _clusterMessengerCopy->runOnAll(command);
+    if (peerName == "") {
+        _clusterMessengerCopy->runOnAll(command);
+    } else {
+        BedrockCommand cmd(SQLiteCommand(SData(command)), nullptr);
+        bool result = _clusterMessengerCopy->runOnPeer(cmd, peerName);
+        if (!result) {
+            SWARN("Failed to run command " << command.methodLine << " on peer " << peerName);
+        }
+    }
     SINFO("Completed broadcast of command " << command.methodLine << ".");
 }
 
 void BedrockServer::onNodeLogin(SQLitePeer* peer)
 {
-    shared_lock<decltype(_crashCommandMutex)> lock(_crashCommandMutex);
-    for (const auto& p : _crashCommands) {
-        for (const auto& table : p.second) {
-            SALERT("Sending crash command " << p.first << " to node " << peer->name << " on login");
-            SData crashCommandSpec(p.first);
-            crashCommandSpec.nameValueMap = table;
-            unique_ptr<BedrockCommand> crashCommand = getCommandFromPlugins(move(crashCommandSpec));
-            for (const auto& fields : table) {
-                crashCommand->crashIdentifyingValues.insert(fields.first);
-            }
-            auto _clusterMessengerCopy = _clusterMessenger;
-            if (_clusterMessengerCopy) {
-                BedrockCommand peerCommand(_generateCrashMessage(crashCommand), nullptr);
-                _clusterMessengerCopy->runOnPeer(peerCommand, peer->name);
+    list<unique_ptr<BedrockCommand>> crashCommandsToSend;
+    {
+        shared_lock<decltype(_crashCommandMutex)> lock(_crashCommandMutex);
+        for (const auto& p : _crashCommands) {
+            for (const auto& table : p.second) {
+                SALERT("Sending crash command " << p.first << " to node " << peer->name << " on login");
+                SData crashCommandSpec(p.first);
+                crashCommandSpec.nameValueMap = table;
+                unique_ptr<BedrockCommand> crashCommand = getCommandFromPlugins(move(crashCommandSpec));
+                for (const auto& fields : table) {
+                    crashCommand->crashIdentifyingValues.insert(fields.first);
+                }
+                crashCommandsToSend.push_back(make_unique<BedrockCommand>(_generateCrashMessage(crashCommand), nullptr));
             }
         }
     }
+
+    for (auto& peerCommand : crashCommandsToSend) {
+        // The cluster connection is already established, even if the peer's private command port is still closed.
+        _syncNode->sendMessageToPeer(peer, peerCommand->request);
+
+        // Keep HTTP replay for older nodes that ignore cluster CRASH_COMMAND messages. Remove once all nodes support it.
+        auto _clusterMessengerCopy = atomic_load(&_clusterMessenger);
+        auto peerName = peer->name;
+        if (_clusterMessengerCopy) {
+            SDetachedThread([command = move(peerCommand), _clusterMessengerCopy, peerName]() {
+                _clusterMessengerCopy->runOnPeer(*command, peerName);
+            });
+        }
+    }
+
+    // Let each plugin send the joining peer any of its own state that needs to replicate.
+    for (auto& p : plugins) {
+        p.second->onNodeLogin(peer);
+    }
 }
 
-void BedrockServer::_acceptSockets() {
-    // Try block because we sometimes catch `std::system_error` from in here (likely from the thread code) and we're
+void BedrockServer::_acceptSockets()
+{
+    // Try block because we sometimes catch `system_error` from in here (likely from the thread code) and we're
     // trying to diagnose exactly what's happening.
     static uint64_t lastLogged = 0;
     try {
@@ -2316,11 +2434,10 @@ void BedrockServer::_acceptSockets() {
 
                 // And start up this socket's thread.
                 _outstandingSocketThreads++;
-                thread t;
                 bool threadStarted = false;
                 while (!threadStarted) {
                     try {
-                        t = thread(&BedrockServer::handleSocket, this, move(socket), port == _controlPort, port == _commandPortPublic, port == _commandPortPrivate);
+                        SDetachedThread(&BedrockServer::handleSocket, this, move(socket), port == _controlPort, port == _commandPortPublic, port == _commandPortPrivate);
                         threadStarted = true;
                     } catch (const system_error& e) {
                         // We don't care about this lock here from a performance perspective, it only happens when we
@@ -2353,12 +2470,6 @@ void BedrockServer::_acceptSockets() {
                         sleep(1);
                     }
                 }
-                try {
-                    t.detach();
-                } catch (const system_error& e) {
-                    SALERT("Caught system_error in thread detach: " << e.code() << ", message: " << e.what());
-                    throw;
-                }
             }
         }
     } catch (const system_error& e) {
@@ -2367,11 +2478,17 @@ void BedrockServer::_acceptSockets() {
     }
 }
 
-unique_ptr<BedrockCommand> BedrockServer::buildCommandFromRequest(SData&& request, Socket& socket, bool shouldTreatAsLocalhost) {
+string BedrockServer::generateCommandID()
+{
+    return args["-nodeName"] + "#" + to_string(_requestCount++);
+}
+
+unique_ptr<BedrockCommand> BedrockServer::buildCommandFromRequest(SData&& request, Socket& socket, bool shouldTreatAsLocalhost)
+{
     SAUTOPREFIX(request);
 
     bool fireAndForget = false;
-    if (SIEquals(request["Connection"], "forget") || (uint64_t)request.calc64("commandExecuteTime") > STimeNow()) {
+    if (SIEquals(request["Connection"], "forget") || (uint64_t) request.calc64("commandExecuteTime") > STimeNow()) {
         // Respond immediately to make it clear we successfully queued it. We won't store the socket on the command.
         SINFO("Firing and forgetting '" << request.methodLine << "'");
         SData response("202 Successfully queued");
@@ -2388,7 +2505,7 @@ unique_ptr<BedrockCommand> BedrockServer::buildCommandFromRequest(SData&& reques
     }
 
     // Get the source ip of the command.
-    char *ip = inet_ntoa(socket.addr.sin_addr);
+    char* ip = inet_ntoa(socket.addr.sin_addr);
     if (!shouldTreatAsLocalhost && ip != "127.0.0.1"s) {
         // Auth checks to see that this value is missing/blank as a security check, so we leave it out for anything
         // originating on 127.0.0.1, or for which we've specified shouldTreatAsLocalhost (which are commands escalated
@@ -2397,238 +2514,254 @@ unique_ptr<BedrockCommand> BedrockServer::buildCommandFromRequest(SData&& reques
         request["_source"] = ip;
     }
 
-    // Pull any serialized https requests off the requests object to apply to the command.
-    string serializedHTTPSRequests = request["httpsRequests"];
-    string serializedData = request["serializedData"];
+    // Pull any serialized https requests off the requests object to apply to the command. Only peers escalating a
+    // command over the private command port send these. A command with completed HTTPS requests skips prePeek and peek,
+    // and plugins validate callers there, so we discard them from any other socket.
+    string serializedHTTPSRequests;
+    string serializedData;
+    if (shouldTreatAsLocalhost) {
+        serializedHTTPSRequests = request["httpsRequests"];
+        serializedData = request["serializedData"];
+    } else if (request.isSet("httpsRequests") || request.isSet("serializedData")) {
+        SWARN("Discarding httpsRequests and serializedData sent outside the private command port for " << request.methodLine);
+    }
     request.erase("httpsRequests");
     request.erase("serializedData");
 
     // Create a command.
     unique_ptr<BedrockCommand> command = getCommandFromPlugins(move(request));
 
-    // Apply HTTPS requests.
-    if (serializedHTTPSRequests.size()) {
-        command->deserializeHTTPSRequests(serializedHTTPSRequests);
-        SINFO("Deserialized " << command->httpsRequests.size() << " HTTPS requests for command " << command->request.methodLine << ".");
-    }
-    if (serializedData.size()) {
-        command->deserializeData(serializedData);
+    // And we and keep track of the client that initiated this command, so we can respond later, except
+    // if we received connection:forget in which case we don't respond later
+    command->initiatingClientID = SIEquals(command->request["Connection"], "forget") ? -1 : socket.id;
+
+    try {
+        // Apply HTTPS requests.
+        if (serializedHTTPSRequests.size()) {
+            command->deserializeHTTPSRequests(serializedHTTPSRequests);
+            SINFO("Deserialized " << command->httpsRequests.size() << " HTTPS requests for command " << command->request.methodLine << ".");
+        }
+        if (serializedData.size()) {
+            command->deserializeData(serializedData);
+        }
+    } catch (const SException& e) {
+        command->complete = true;
+        command->response.methodLine = e.method;
+    } catch (const exception& e) {
+        command->complete = true;
+        command->response.methodLine = e.what();
+    } catch (...) {
+        command->complete = true;
+        command->response.methodLine = "500 UNKNOWN ERROR";
     }
 
     SDEBUG("Deserialized command " << command->request.methodLine);
     command->socket = fireAndForget ? nullptr : &socket;
 
-    if (command->writeConsistency != SQLiteNode::QUORUM && _syncCommands.find(command->request.methodLine) != _syncCommands.end()) {
-        command->writeConsistency = SQLiteNode::QUORUM;
-        _lastQuorumCommandTime = STimeNow();
-        SINFO("Forcing QUORUM consistency for command " << command->request.methodLine);
+    if (_synchronousCommands.find(command->request.methodLine) != _synchronousCommands.end()) {
+        command->isSynchronous = true;
+        SINFO("Running command " << command->request.methodLine << " on the blocking commit thread.");
     }
-
-    // This is important! All commands passed through the entire cluster must have unique IDs, or they
-    // won't get routed properly from follower to leader and back.
-    // If the command specifies an ID header (for HTTP escalations) use that, otherwise generate one.
-    auto existingID = command->request.nameValueMap.find("ID");
-    if (existingID != command->request.nameValueMap.end()) {
-        command->id = existingID->second;
-    } else {
-        command->id = args["-nodeName"] + "#" + to_string(_requestCount++);
-    }
-
-    // And we and keep track of the client that initiated this command, so we can respond later, except
-    // if we received connection:forget in which case we don't respond later
-    command->initiatingClientID = SIEquals(command->request["Connection"], "forget") ? -1 : socket.id;
 
     return command;
 }
 
-void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fromPublicCommandPort, bool fromPrivateCommandPort) {
-    shared_lock<shared_mutex> controlPortLock(_controlPortExclusionMutex, defer_lock);
-    if (fromControlPort) {
-        controlPortLock.lock();
-    }
-
-    // Initialize and get a unique thread ID.
-    string threadName = "socket" + to_string(_socketThreadNumber++);
-    SInitialize(threadName);
-    SINFO("[performance] Socket thread starting");
-
-    BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
-    uint64_t requestTimeoutMs = portPlugin ? portPlugin->getPortRequestTimeoutMs() : 0;
-    uint64_t requestDeadline = requestTimeoutMs ? socket.openTime + requestTimeoutMs * STIME_US_PER_MS : 0;
-
-    // This outer loop just runs until the entire socket life cycle is done, meaning it deserializes a command,
-    // waits for it to get processed, deserializes another, etc, until the socket gets closed.
-    // This whole block is largely duplicated from `postPoll` and modified to work on a single non-blocking socket.
-    while (socket.state != STCPManager::Socket::CLOSED) {
-        // We are going to call `poll` in a loop with only this one socket as a file descriptor.
-        // The reason for this is because it's possible that a client is connected to us, and not sending us any data.
-        // It may be waiting for it's own data before it can send us a request, or it may have just forgotten to
-        // disconnect. In the normal case, this is no big deal, we can wait inside `recv` until it either sends us some
-        // data or it disconnects. The exception is if we want to shut down. In that case, we need to know to close the
-        // socket at some point, so what we do is `poll` with a 1 second timeout, and if we ever hit the timeout and
-        // are in a `shutting down` state, then we finish up and exit. In any other case, we just wait in `poll` again
-        // until we get some data or a disconnection.
-        int pollResult = 0;
-        struct pollfd pollStruct = { socket.s, POLLIN, 0 };
-
-        // As long as `poll` returns 0 we've timed out, indicating that we're still waiting for something to happen. In
-        // that case, we'll loop again *unless* we're shutting down.
-        while (true) {
-            uint64_t now = STimeNow();
-            if (requestDeadline && now >= requestDeadline) {
-                socket.shutdown(Socket::CLOSED);
-                break;
-            }
-            uint64_t pollTimeoutMs = 1'000;
-            if (requestDeadline) {
-                uint64_t remainingUS = requestDeadline - now;
-                pollTimeoutMs = min<uint64_t>(pollTimeoutMs,
-                                               (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
-            }
-            pollResult = poll(&pollStruct, 1, (int)pollTimeoutMs);
-            if (pollResult) {
-                break;
-            }
-            if (_shutdownState != RUNNING) {
-                SINFO("Socket thread exiting because no data and shutting down.");
-                socket.shutdown(Socket::CLOSED);
-                break;
-            }
+void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fromPublicCommandPort, bool fromPrivateCommandPort)
+{
+    try {
+        shared_lock<shared_mutex> controlPortLock(_controlPortExclusionMutex, defer_lock);
+        if (fromControlPort) {
+            controlPortLock.lock();
         }
 
-        if (requestDeadline && STimeNow() >= requestDeadline) {
-            socket.shutdown(Socket::CLOSED);
-        }
+        // Initialize and get a unique thread ID.
+        string threadName = "socket" + to_string(_socketThreadNumber++);
+        SInitialize(threadName);
+        SINFO("[performance] Socket thread starting");
 
-        // If the above loop didn't close the socket due to inactivity at shutdown, let's handle the activity.
-        if (socket.state != STCPManager::Socket::CLOSED) {
-            if (pollResult < 0) {
-                // This is an exceptional case, we'll just kill the socket if this happens and let the client reconnect.
-                SINFO("Poll failed: " << strerror(errno));
-                socket.shutdown(Socket::CLOSED);
-            } else {
-                // We've either got new data, or an error on the socket. Let's determine which by trying to read.
-                if (!socket.recv()) {
-                    // If reading failed, then the socket was closed.
+        BedrockPortPlugin* portPlugin = static_cast<BedrockPortPlugin*>(socket.data);
+        uint64_t requestTimeoutMs = portPlugin ? portPlugin->getPortRequestTimeoutMs() : 0;
+        uint64_t requestDeadline = requestTimeoutMs ? socket.openTime + requestTimeoutMs * STIME_US_PER_MS : 0;
+
+        // This outer loop just runs until the entire socket life cycle is done, meaning it deserializes a command,
+        // waits for it to get processed, deserializes another, etc, until the socket gets closed.
+        // This whole block is largely duplicated from `postPoll` and modified to work on a single non-blocking socket.
+        while (socket.state != STCPManager::Socket::CLOSED) {
+            // We are going to call `poll` in a loop with only this one socket as a file descriptor.
+            // The reason for this is because it's possible that a client is connected to us, and not sending us any data.
+            // It may be waiting for it's own data before it can send us a request, or it may have just forgotten to
+            // disconnect. In the normal case, this is no big deal, we can wait inside `recv` until it either sends us some
+            // data or it disconnects. The exception is if we want to shut down. In that case, we need to know to close the
+            // socket at some point, so what we do is `poll` with a 1 second timeout, and if we ever hit the timeout and
+            // are in a `shutting down` state, then we finish up and exit. In any other case, we just wait in `poll` again
+            // until we get some data or a disconnection.
+            int pollResult = 0;
+            struct pollfd pollStruct = {socket.s, POLLIN, 0};
+
+            // As long as `poll` returns 0 we've timed out, indicating that we're still waiting for something to happen. In
+            // that case, we'll loop again *unless* we're shutting down.
+            while (true) {
+                uint64_t now = STimeNow();
+                if (requestDeadline && now >= requestDeadline) {
                     socket.shutdown(Socket::CLOSED);
+                    break;
                 }
-            }
-        }
-
-        // Now, if the socket hasn't been closed, we'll try to handle the new data on it appropriately.
-        if (socket.state == STCPManager::Socket::CONNECTED) {
-            // If there's a request, we'll dequeue it.
-            SData request;
-
-            // If the socket is owned by a plugin, we let the plugin populate our request.
-            if (portPlugin) {
-                // Call the plugin's handler.
-                portPlugin->onPortRecv(&socket, request);
-                if (!request.empty()) {
-                    // If it populated our request, then we'll save the plugin name so we can handle the response.
-                    request["plugin"] = portPlugin->getName();
+                uint64_t pollTimeoutMs = 1'000;
+                if (requestDeadline) {
+                    uint64_t remainingUS = requestDeadline - now;
+                    pollTimeoutMs = min<uint64_t>(pollTimeoutMs,
+                                                   (remainingUS + STIME_US_PER_MS - 1) / STIME_US_PER_MS);
                 }
-            } else {
-                // Otherwise, handle any default request.
-                int requestSize = 0;
-                if (socket.recvBuffer.startsWithHTTPRequest()) {
-                    requestSize = request.deserialize(socket.recvBuffer);
-                    socket.recvBuffer.consumeFront(requestSize);
+                pollResult = poll(&pollStruct, 1, (int) pollTimeoutMs);
+                if (pollResult) {
+                    break;
                 }
-
-                // If this socket was accepted from the public command port, and that's supposed to be closed now, set
-                // `Connection: close` so that we don't keep doing a bunch of activity on it.
-                if (requestSize && fromPublicCommandPort && _isCommandPortLikelyBlocked) {
-                    request["Connection"] = "close";
-                }
-            }
-
-            // If we have a populated request, from either a plugin or our default handling, we'll queue up the
-            // command.
-            if (!request.empty()) {
-                // Make a command from our request.
-                unique_ptr<BedrockCommand> command = buildCommandFromRequest(move(request), socket, fromPrivateCommandPort);
-
-                if (!command) {
-                    // If we couldn't build a command, this was some sort of unusual exception case (like trying to
-                    // schedule a command in the future while shutting down). We can just give up.
-                    SINFO("No command from request, closing socket.");
+                if (_shutdownState != RUNNING) {
+                    SINFO("Socket thread exiting because no data and shutting down.");
                     socket.shutdown(Socket::CLOSED);
-                } else if (!_handleIfStatusOrControlCommand(command)) {
-                    if (fromControlPort && _shutdownState != RUNNING) {
-                        // Don't handle non-control commands on the control port if we're shutting down. As the control
-                        // port can remain open through shutdown (in the case of detaching) and can expect DB access,
-                        // which is being turned off, these could cause weird crashes. Instead, just return an error.
-                        command->response.methodLine = "500 Server Shutting Down";
-                        _reply(command);
-                    } else {
-                        // If it's not handled by `_handleIfStatusOrControlCommand` we fall into the queuing logic.
-                        // If the command has a socket (it's this socket) then we need to wait for it to finish before
-                        // we can dequeue the next command, so that the responses all end up delivered in order.
-                        // If a command *doesn't* have a socket, then that's a special case for a `fire and forget`
-                        // command that was already responded to in `buildCommandFromRequest` and we can move on to the
-                        // next thing immediately.
-                        mutex m;
-                        condition_variable cv;
-                        atomic<bool> finished = false;
+                    break;
+                }
+            }
 
-                        function<void()> callback = [&m, &cv, &finished]() {
-                            // Lock the mutex above (which will be locked by this thread while we're queuing), which waits
-                            // for `handleSocket` to release it's lock (by calling `wait`), and then notify the waiting
-                            // socket thread.
-                            lock_guard lock(m);
-                            finished = true;
-                            cv.notify_all();
-                        };
+            if (requestDeadline && STimeNow() >= requestDeadline) {
+                socket.shutdown(Socket::CLOSED);
+            }
 
-                        // Ok, none of above synchronization code gets called unless the command has a socket to respond on.
-                        bool hasSocket = command->socket;
-                        if (hasSocket) {
-                            // Set the destructor callback for when the command finishes.
-                            command->destructionCallback = &callback;
-                        }
-
-                        // Running the command in a separate thread allows this thread to poll the client socket and if it is
-                        // disconnected, abort the command.
-                        atomic<bool>& commandShouldAbortFlag = command->shouldAbort;
-                        thread commandThread(
-                            [&](){
-                                SInitialize(threadName + "_cmd");
-                                runCommand(move(command));
-                            }
-                        );
-
-                        // Now that the command is running, we wait for it to complete (if it has a socket, and hasn't finished by the time we get to this point).
-                        // When this happens, destructionCallback fires, sets `finished` to true, and we can move on to the next request.
-                        unique_lock<mutex> lock(m);
-                        while (!finished && hasSocket) {
-                            struct pollfd disconnectCheck = {socket.s, (POLLIN | POLLRDHUP), 0};
-                            if (poll(&disconnectCheck, 1, 0) > 0) {
-                                if (disconnectCheck.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) {
-                                    SINFO("Socket disconnected with command running, aborting.");
-                                    commandShouldAbortFlag = true;
-                                }
-                            }
-
-                            // We also force an abort if we're shutting down.
-                            auto shutdownTime = _shutdownTime.load();
-                            if (shutdownTime != chrono::time_point<chrono::steady_clock>{} && chrono::steady_clock::now() >= shutdownTime) {
-                                SINFO("Aborting command past shutdown timeout limit.");
-                                commandShouldAbortFlag = true;
-                            }
-                            cv.wait_for(lock, chrono::seconds(1));
-                        }
-
-                        commandThread.join();
+            // If the above loop didn't close the socket due to inactivity at shutdown, let's handle the activity.
+            if (socket.state != STCPManager::Socket::CLOSED) {
+                if (pollResult < 0) {
+                    // This is an exceptional case, we'll just kill the socket if this happens and let the client reconnect.
+                    SINFO("Poll failed: " << strerror(errno));
+                    socket.shutdown(Socket::CLOSED);
+                } else {
+                    // We've either got new data, or an error on the socket. Let's determine which by trying to read.
+                    if (!socket.recv()) {
+                        // If reading failed, then the socket was closed.
+                        socket.shutdown(Socket::CLOSED);
                     }
                 }
             }
-        } else if (socket.state == STCPManager::Socket::SHUTTINGDOWN || socket.state == STCPManager::Socket::CLOSED) {
-            // Do nothing here except prevent the warning below from firing. This loop should exit on the next
-            // iteration.
-        } else {
-            SWARN("Socket in unhandled state: " << socket.state);
+
+            // Now, if the socket hasn't been closed, we'll try to handle the new data on it appropriately.
+            if (socket.state == STCPManager::Socket::CONNECTED) {
+                // If there's a request, we'll dequeue it.
+                SData request;
+
+                // If the socket is owned by a plugin, we let the plugin populate our request.
+                if (portPlugin) {
+                    // Call the plugin's handler.
+                    portPlugin->onPortRecv(&socket, request);
+                    if (!request.empty()) {
+                        // If it populated our request, then we'll save the plugin name so we can handle the response.
+                        request["plugin"] = portPlugin->getName();
+                    }
+                } else {
+                    // Otherwise, handle any default request.
+                    int requestSize = 0;
+                    if (socket.recvBuffer.startsWithHTTPRequest()) {
+                        requestSize = request.deserialize(socket.recvBuffer);
+                        socket.recvBuffer.consumeFront(requestSize);
+                    }
+
+                    // If this socket was accepted from the public command port, and that's supposed to be closed now, set
+                    // `Connection: close` so that we don't keep doing a bunch of activity on it.
+                    if (requestSize && fromPublicCommandPort && _isCommandPortLikelyBlocked) {
+                        request["Connection"] = "close";
+                    }
+                }
+
+                // If we have a populated request, from either a plugin or our default handling, we'll queue up the
+                // command.
+                if (!request.empty()) {
+                    // Make a command from our request.
+                    unique_ptr<BedrockCommand> command = buildCommandFromRequest(move(request), socket, fromPrivateCommandPort);
+
+                    if (!command) {
+                        // If we couldn't build a command, this was some sort of unusual exception case (like trying to
+                        // schedule a command in the future while shutting down). We can just give up.
+                        SINFO("No command from request, closing socket.");
+                        socket.shutdown(Socket::CLOSED);
+                    } else if (!_handleIfStatusOrControlCommand(command)) {
+                        if (fromControlPort && _shutdownState != RUNNING) {
+                            // Don't handle non-control commands on the control port if we're shutting down. As the control
+                            // port can remain open through shutdown (in the case of detaching) and can expect DB access,
+                            // which is being turned off, these could cause weird crashes. Instead, just return an error.
+                            command->response.methodLine = "500 Server Shutting Down";
+                            _reply(command);
+                        } else {
+                            // If it's not handled by `_handleIfStatusOrControlCommand` we fall into the queuing logic.
+                            // If the command has a socket (it's this socket) then we need to wait for it to finish before
+                            // we can dequeue the next command, so that the responses all end up delivered in order.
+                            // If a command *doesn't* have a socket, then that's a special case for a `fire and forget`
+                            // command that was already responded to in `buildCommandFromRequest` and we can move on to the
+                            // next thing immediately.
+                            mutex m;
+                            condition_variable cv;
+                            atomic<bool> finished = false;
+
+                            function<void()> callback = [&m, &cv, &finished]() {
+                                // Lock the mutex above (which will be locked by this thread while we're queuing), which waits
+                                // for `handleSocket` to release it's lock (by calling `wait`), and then notify the waiting
+                                // socket thread.
+                                lock_guard lock(m);
+                                finished = true;
+                                cv.notify_all();
+                            };
+
+                            // Ok, none of above synchronization code gets called unless the command has a socket to respond on.
+                            bool hasSocket = command->socket;
+                            if (hasSocket) {
+                                // Set the destructor callback for when the command finishes.
+                                command->destructionCallback = &callback;
+                            }
+
+                            // Running the command in a separate thread allows this thread to poll the client socket and if it is
+                            // disconnected, abort the command.
+                            atomic<bool>& commandShouldAbortFlag = command->shouldAbort;
+                            uint64_t commandThreadStartTime = STimeNow();
+                            thread commandThread(
+                                [&, commandThreadStartTime]() {
+                                SInitialize(threadName + "_cmd");
+                                command->recordTiming(BedrockCommand::COMMAND_THREAD, commandThreadStartTime);
+                                runCommand(move(command));
+                            });
+
+                            // Now that the command is running, we wait for it to complete (if it has a socket, and hasn't finished by the time we get to this point).
+                            // When this happens, destructionCallback fires, sets `finished` to true, and we can move on to the next request.
+                            unique_lock<mutex> lock(m);
+                            while (!finished && hasSocket) {
+                                struct pollfd disconnectCheck = {socket.s, (POLLIN | POLLRDHUP), 0};
+                                if (poll(&disconnectCheck, 1, 0) > 0) {
+                                    if (!commandShouldAbortFlag && disconnectCheck.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) {
+                                        SINFO("Socket disconnected with command running, aborting.");
+                                        commandShouldAbortFlag = true;
+                                    }
+                                }
+
+                                // We also force an abort if we're shutting down.
+                                auto shutdownTime = _shutdownTime.load();
+                                if (!commandShouldAbortFlag && shutdownTime != chrono::time_point<chrono::steady_clock>{} && chrono::steady_clock::now() >= shutdownTime) {
+                                    SINFO("Aborting command past shutdown timeout limit.");
+                                    commandShouldAbortFlag = true;
+                                }
+                                cv.wait_for(lock, chrono::seconds(1));
+                            }
+
+                            commandThread.join();
+                        }
+                    }
+                }
+            } else if (socket.state == STCPManager::Socket::SHUTTINGDOWN || socket.state == STCPManager::Socket::CLOSED) {
+                // Do nothing here except prevent the warning below from firing. This loop should exit on the next
+                // iteration.
+            } else {
+                SWARN("Socket in unhandled state: " << socket.state);
+            }
         }
+    } catch (const exception& e) {
+        SALERT("handleSocket got exception: " << e.what());
+    } catch (...) {
+        SALERT("handleSocket got unknown exception");
     }
 
     // At this point out socket is closed and we can clean up.
@@ -2651,13 +2784,15 @@ void BedrockServer::handleSocket(Socket&& socket, bool fromControlPort, bool fro
     }
 }
 
-void BedrockServer::notifyStateChangeToPlugins(SQLite& db, SQLiteNodeState newState) {
+void BedrockServer::notifyStateChangeToPlugins(SQLite& db, SQLiteNodeState newState)
+{
     for (auto plugin : plugins) {
         plugin.second->stateChanged(db, newState);
     }
 }
 
-SQLiteNodeState BedrockServer::getState() const {
+SQLiteNodeState BedrockServer::getState() const
+{
     auto _syncNodeCopy = atomic_load(&_syncNode);
     if (_syncNodeCopy) {
         return _syncNodeCopy->getState();

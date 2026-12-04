@@ -1,20 +1,26 @@
+#include <libstuff/JSON/Value.h>
 #include <libstuff/SData.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct StatusTest : tpunit::TestFixture {
+struct StatusTest : tpunit::TestFixture
+{
     StatusTest()
         : tpunit::TestFixture("Status",
                               BEFORE_CLASS(StatusTest::setup),
                               AFTER_CLASS(StatusTest::teardown),
-                              TEST(StatusTest::status)) { }
+                              TEST(StatusTest::status))
+    {
+    }
 
     BedrockClusterTester* tester;
 
-    void setup() {
+    void setup()
+    {
         tester = new BedrockClusterTester();
     }
 
-    void teardown() {
+    void teardown()
+    {
         delete tester;
     }
 
@@ -30,7 +36,6 @@ struct StatusTest : tpunit::TestFixture {
                 BedrockTester& brtester = tester->getTester(i);
 
                 SData status("Status");
-                status["writeConsistency"] = "ASYNC";
 
                 // Ok, send them all!
                 auto result = brtester.executeWaitVerifyContent(status);
@@ -46,12 +51,12 @@ struct StatusTest : tpunit::TestFixture {
         threads.clear();
 
         for (int i = 0; i < 3; i++) {
-            STable json = SParseJSONObject(responses[i]);
-            auto peers = SParseJSONArray(json["peerList"]);
+            JSON::Value json = JSON::Value::parse(responses[i]);
+            auto peers = json["peerList"];
             if (i == 0) {
-                ASSERT_EQUAL(json["isLeader"], "true");
+                ASSERT_EQUAL(json["isLeader"].getBool(), true);
             } else {
-                ASSERT_EQUAL(json["isLeader"], "false");
+                ASSERT_EQUAL(json["isLeader"].getBool(), false);
             }
             ASSERT_EQUAL(peers.size(), 2);
         }

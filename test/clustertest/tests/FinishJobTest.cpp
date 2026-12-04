@@ -3,7 +3,8 @@
 #include <test/clustertest/BedrockClusterTester.h>
 #include <test/tests/jobs/JobTestHelper.h>
 
-struct FinishJobTest : tpunit::TestFixture {
+struct FinishJobTest : tpunit::TestFixture
+{
     FinishJobTest()
         : tpunit::TestFixture("FinishJob",
                               BEFORE_CLASS(FinishJobTest::setupClass),
@@ -15,6 +16,8 @@ struct FinishJobTest : tpunit::TestFixture {
                               TEST(FinishJobTest::finishingParentUnPausesChildren),
                               TEST(FinishJobTest::deleteFinishedJobWithNoChildren),
                               TEST(FinishJobTest::hasRepeat),
+                              TEST(FinishJobTest::scheduledRetryAfterPreservesAnchorAcrossChildren),
+                              TEST(FinishJobTest::repeatSwitchedToScheduledWhileRunning),
                               TEST(FinishJobTest::inRunqueuedState),
                               TEST(FinishJobTest::hasRepeatWithDelay),
                               TEST(FinishJobTest::hasDelay),
@@ -23,36 +26,43 @@ struct FinishJobTest : tpunit::TestFixture {
                               TEST(FinishJobTest::hasNextRun),
                               TEST(FinishJobTest::simpleFinishJobWithHttp),
                               AFTER(FinishJobTest::tearDown),
-                              AFTER_CLASS(FinishJobTest::tearDownClass)) { }
+                              AFTER_CLASS(FinishJobTest::tearDownClass))
+    {
+    }
 
     BedrockClusterTester* clusterTester;
     BedrockTester* tester;
 
-    void setupClass() {
+    void setupClass()
+    {
         clusterTester = new BedrockClusterTester(ClusterSize::THREE_NODE_CLUSTER, {});
         tester = &(clusterTester->getTester(1));
     }
 
     // Reset the jobs table
-    void tearDown() {
+    void tearDown()
+    {
         SData command("Query");
         command["query"] = "DELETE FROM jobs WHERE jobID > 0;";
         clusterTester->getTester(0).executeWaitVerifyContent(command);
     }
 
-    void tearDownClass() {
+    void tearDownClass()
+    {
         delete clusterTester;
     }
 
     // Throw an error if the job doesn't exist
-    void nonExistentJob() {
+    void nonExistentJob()
+    {
         SData command("FinishJob");
         command["jobID"] = "1";
         tester->executeWaitVerifyContent(command, "404 No job with this jobID");
     }
 
     // Throw an error if the job is not in RUNNING state
-    void notInRunningState() {
+    void notInRunningState()
+    {
         // Create a job
         SData command("CreateJob");
         command["name"] = "job";
@@ -67,7 +77,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // If job has a parentID, the parent should be paused
-    void parentIsNotPaused() {
+    void parentIsNotPaused()
+    {
         // Create the parent
         SData command("CreateJob");
         command["name"] = "parent";
@@ -105,7 +116,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Child jobs that are in the FINISHED or CANCELLED state should be deleted when the parent is finished
-    void removeFinishedAndCancelledChildren() {
+    void removeFinishedAndCancelledChildren()
+    {
         // Create the parent
         SData command("CreateJob");
         command["name"] = "parent";
@@ -185,7 +197,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Update the job data if new data is passed
-    void updateData() {
+    void updateData()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -215,7 +228,114 @@ struct FinishJobTest : tpunit::TestFixture {
         ASSERT_EQUAL(result[0][0], SComposeJSONObject(data));
     }
 
-    void finishingParentUnPausesChildren() {
+    void scheduledRetryAfterPreservesAnchorAcrossChildren()
+    {
+        const string firstRun = SComposeTime("%Y-%m-%d %H:%M:%S", STimeNow() - STIME_US_PER_S);
+
+        SData command("CreateJob");
+        command["name"] = "parent";
+        command["firstRun"] = firstRun;
+        command["repeat"] = "SCHEDULED, +1 DAY";
+        command["retryAfter"] = "+5 MINUTES";
+        command["data"] = "{\"phase\":\"initial\"}";
+        const string parentID = tester->executeWaitVerifyContentTable(command)["jobID"];
+
+        command.clear();
+        command.methodLine = "GetJob";
+        command["name"] = "parent";
+        STable runningParent = tester->executeWaitVerifyContentTable(command);
+
+        SQResult result;
+        clusterTester->getTester(0).readDB("SELECT JSON_EXTRACT(data, '$.originalNextRun') FROM jobs WHERE jobID=" + parentID + ";", result);
+        ASSERT_EQUAL(result[0][0], firstRun);
+
+        command.clear();
+        command.methodLine = "CreateJob";
+        command["name"] = "child";
+        command["parentJobID"] = parentID;
+        const string childID = tester->executeWaitVerifyContentTable(command)["jobID"];
+
+        command.clear();
+        command.methodLine = "FinishJob";
+        command["jobID"] = parentID;
+        command["data"] = runningParent["data"];
+        tester->executeWaitVerifyContent(command);
+
+        clusterTester->getTester(0).readDB("SELECT state, nextRun FROM jobs WHERE jobID=" + parentID + ";", result);
+        ASSERT_EQUAL(result[0][0], "PAUSED");
+        ASSERT_EQUAL(result[0][1], firstRun);
+
+        command.clear();
+        command.methodLine = "GetJob";
+        command["name"] = "child";
+        tester->executeWaitVerifyContent(command);
+        command.clear();
+        command.methodLine = "FinishJob";
+        command["jobID"] = childID;
+        tester->executeWaitVerifyContent(command);
+
+        command.clear();
+        command.methodLine = "GetJob";
+        command["name"] = "parent";
+        STable resumedParent = tester->executeWaitVerifyContentTable(command);
+        command.clear();
+        command.methodLine = "FinishJob";
+        command["jobID"] = parentID;
+        command["data"] = resumedParent["data"];
+        tester->executeWaitVerifyContent(command);
+
+        clusterTester->getTester(0).readDB("SELECT nextRun, JSON_EXTRACT(data, '$.originalNextRun') FROM jobs WHERE jobID=" + parentID + ";", result);
+        SQResult expected;
+        clusterTester->getTester(0).readDB("SELECT DATETIME(" + SQ(firstRun) + ", '+1 DAY');", expected);
+        ASSERT_EQUAL(result[0][0], expected[0][0]);
+        ASSERT_TRUE(result[0][1].empty());
+    }
+
+    // A job dequeued with a FINISHED repeat has no originalNextRun. If the worker switches it to a SCHEDULED repeat
+    // while running, FinishJob falls back to the `nextRun` the worker set.
+    void repeatSwitchedToScheduledWhileRunning()
+    {
+        SData command("CreateJob");
+        command["name"] = "job";
+        command["repeat"] = "FINISHED, +1 DAY, START OF DAY, +2 HOURS";
+        command["retryAfter"] = "+5 MINUTES";
+        command["data"] = "{\"policyID\":\"ABC\"}";
+        const string jobID = tester->executeWaitVerifyContentTable(command)["jobID"];
+
+        command.clear();
+        command.methodLine = "GetJob";
+        command["name"] = "job";
+        STable runningJob = tester->executeWaitVerifyContentTable(command);
+
+        SQResult result;
+        clusterTester->getTester(0).readDB("SELECT state, JSON_EXTRACT(data, '$.originalNextRun') FROM jobs WHERE jobID=" + jobID + ";", result);
+        ASSERT_EQUAL(result[0][0], "RUNQUEUED");
+        ASSERT_TRUE(result[0][1].empty());
+
+        const string scheduledNextRun = SComposeTime("%Y-%m-%d %H:%M:%S", STimeNow() + STIME_US_PER_S * 60 * 60 * 24);
+        command.clear();
+        command.methodLine = "UpdateJob";
+        command["jobID"] = jobID;
+        command["data"] = runningJob["data"];
+        command["repeat"] = "SCHEDULED, +1 DAY";
+        command["nextRun"] = scheduledNextRun;
+        tester->executeWaitVerifyContent(command);
+
+        command.clear();
+        command.methodLine = "FinishJob";
+        command["jobID"] = jobID;
+        command["data"] = runningJob["data"];
+        tester->executeWaitVerifyContent(command);
+
+        clusterTester->getTester(0).readDB("SELECT state, nextRun FROM jobs WHERE jobID=" + jobID + ";", result);
+        SQResult expected;
+        clusterTester->getTester(0).readDB("SELECT DATETIME(" + SQ(scheduledNextRun) + ", '+1 DAY');", expected);
+        ASSERT_EQUAL(result[0][0], "QUEUED");
+        ASSERT_EQUAL(result[0][1], expected[0][0]);
+    }
+
+    void finishingParentUnPausesChildren()
+    {
         // Create the parent
         SData command("CreateJob");
         command["name"] = "parent";
@@ -267,13 +387,14 @@ struct FinishJobTest : tpunit::TestFixture {
                 ASSERT_EQUAL(row[1], "QUEUED");
             } else if (row[0] == cancelledChildID) {
                 ASSERT_EQUAL(row[1], "QUEUED");
-            } else { 
+            } else {
                 ASSERT_TRUE(false);
             }
         }
     }
 
-    void deleteFinishedJobWithNoChildren() {
+    void deleteFinishedJobWithNoChildren()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -299,7 +420,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Cannot retry with a negative delay
-    void negativeDelay() {
+    void negativeDelay()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -321,7 +443,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Finish with a positive delay and confirm nextRun is updated appropriately
-    void positiveDelay() {
+    void positiveDelay()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -354,7 +477,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Finish a job with a repeat
-    void hasRepeat() {
+    void hasRepeat()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -383,7 +507,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // Finish job in RUNQUEUED state
-    void inRunqueuedState() {
+    void inRunqueuedState()
+    {
         // Create a job
         SData command("CreateJob");
         command["name"] = "job";
@@ -399,7 +524,7 @@ struct FinishJobTest : tpunit::TestFixture {
 
         // Confirm the job is in RUNQUEUED
         SQResult result;
-        clusterTester->getTester(0).readDB("SELECT state FROM jobs WHERE jobID = " + jobID + ";",  result);
+        clusterTester->getTester(0).readDB("SELECT state FROM jobs WHERE jobID = " + jobID + ";", result);
         ASSERT_EQUAL(result[0][0], "RUNQUEUED");
 
         // Finish it
@@ -409,12 +534,13 @@ struct FinishJobTest : tpunit::TestFixture {
         tester->executeWaitVerifyContent(command);
 
         // Finishing the job should remove it from the table
-        clusterTester->getTester(0).readDB("SELECT * FROM jobs WHERE jobID = " + jobID + ";",  result);
+        clusterTester->getTester(0).readDB("SELECT * FROM jobs WHERE jobID = " + jobID + ";", result);
         ASSERT_TRUE(result.empty());
     }
 
     // FinishJob with repeat should ignore the 'delay' parameter
-    void hasRepeatWithDelay() {
+    void hasRepeatWithDelay()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -443,7 +569,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // FinishJob should ignore the 'delay' parameter
-    void hasDelay() {
+    void hasDelay()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -470,7 +597,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // FinishJob with repeat should ignore the 'nextRun' parameter
-    void hasRepeatWithNextRun() {
+    void hasRepeatWithNextRun()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -499,7 +627,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // FinishJob should delete any job with data.delete = true
-    void hasDataDelete() {
+    void hasDataDelete()
+    {
         // Create the recurring job
         SData command("CreateJob");
         command["name"] = "job";
@@ -529,7 +658,8 @@ struct FinishJobTest : tpunit::TestFixture {
     }
 
     // FinishJob should ignore the 'nextRun' parameter
-    void hasNextRun() {
+    void hasNextRun()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";
@@ -549,14 +679,14 @@ struct FinishJobTest : tpunit::TestFixture {
         command["nextRun"] = "2017-09-07 23:11:11";
         tester->executeWaitVerifyContent(command);
 
-
         // Confirm the job was deleted instead of being rescheduled
         SQResult result;
         clusterTester->getTester(0).readDB("SELECT * FROM jobs WHERE jobID = " + jobID + ";", result);
         ASSERT_TRUE(result.empty());
     }
 
-    void simpleFinishJobWithHttp() {
+    void simpleFinishJobWithHttp()
+    {
         // Create the job
         SData command("CreateJob");
         command["name"] = "job";

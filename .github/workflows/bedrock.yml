@@ -1,8 +1,7 @@
 name: Bedrock Test Suite
 on:
-  push:
-    branches: # this ignores tag pushes, and only looks at branches.
-      - '**'
+  pull_request:
+    types: [opened, synchronize]
   release:
     types: [prereleased, published]
 concurrency:
@@ -13,9 +12,30 @@ env:
   # Use mirror.bastion1.sjc if running locally
   APT_MIRROR_URL: "apt-mirror.expensify.com:843"
 jobs:
+  Style_Check:
+    name: "C++ Styler"
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      packages: read
+    container:
+      image: ghcr.io/expensify/auth-test-build:latest
+      env:
+        GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+    steps:
+    - name: Checkout Bedrock
+      # v4.1.0
+      uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608
+      with:
+        repository: Expensify/Bedrock
+        path: .
+        # Set fetch-depth to 0 so that we can compare HEAD with all git log history
+        fetch-depth: 0
+    - name: Run style checks
+      run: "./ci_style.sh"
+
   Build_Bedrock:
     name: "Create Bedrock and Test"
-    runs-on: ubuntu-24.04-v64 # The biggest and best for my baby
+    runs-on: blacksmith-32vcpu-ubuntu-2404 # The biggest and best for my baby
     permissions:
       packages: read
     container:
@@ -42,6 +62,8 @@ jobs:
     - name: Mark failure if debugging
       if: runner.debug == '1'
       run: exit 1
+    - name: Install dependencies
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Build Bedrock
       run: "./ci_build.sh"
     - name: Upload binaries
@@ -50,6 +72,7 @@ jobs:
         name: bedrock-binaries
         path: |
           bedrock
+          bedrock-test-port-server
           test/test
           test/clustertest/clustertest
           test/clustertest/testplugin/testplugin.so
@@ -58,7 +81,7 @@ jobs:
         compression-level: 1
   BedrockTests:
     name: "Bedrock Tests"
-    runs-on: ubuntu-24.04-v64
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     permissions:
       packages: read
     container:
@@ -74,6 +97,8 @@ jobs:
       with:
         repository: Expensify/Bedrock
         path: .
+    - name: Install dependencies
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Download binaries
       uses: ./.github/actions/composite/download-binaries
     - name: Setup tmate session
@@ -91,9 +116,16 @@ jobs:
       env:
         ENABLE_HCTREE: "false"
       run: "./ci_tests.sh"
+    - name: Upload crash logs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: bedrock-crash-logs
+        path: /tmp/bedrock_crash_*.log
+        if-no-files-found: ignore
   BedrockTestsWithHCTree:
     name: "Bedrock Tests with HCTree"
-    runs-on: ubuntu-24.04-v64
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
       packages: read
@@ -109,6 +141,8 @@ jobs:
       with:
         repository: Expensify/Bedrock
         path: .
+    - name: Install dependencies
+      run: apt-get update -y && apt-get install -y libzstd-dev libncurses-dev libssl-dev
     - name: Download binaries
       uses: ./.github/actions/composite/download-binaries
     - name: Setup tmate session
@@ -124,13 +158,22 @@ jobs:
       run: exit 1
     - name: Run tests
       run: "ENABLE_HCTREE=true ./ci_tests.sh"
+    - name: Upload crash logs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: bedrock-crash-logs-hctree
+        path: /tmp/bedrock_crash_*.log
+        if-no-files-found: ignore
   Upload_Bedrock_Binaries:
     name: "Upload Bedrock Binaries"
     if: "${{ startsWith(github.ref, 'refs/tags/') }}"
-    runs-on: ubuntu-24.04-v64
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 30
     needs: [BedrockTests,BedrockTestsWithHCTree]
     steps:
+    - name: Checkout Bedrock
+      uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608
     - name: Download binaries
       uses: ./.github/actions/composite/download-binaries
     - name: Strip bedrock binary

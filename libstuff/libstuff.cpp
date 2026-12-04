@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <cxxabi.h>
 #include <sys/ioctl.h>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 
@@ -20,14 +21,16 @@
 #include <sys/stat.h>
 #include <zlib.h>
 
-#include <mbedtls/aes.h>
-#include <mbedtls/base64.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 
+#include <libstuff/JSON/Value.h>
 #include <libstuff/SQResult.h>
 #include <libstuff/SData.h>
 #include <libstuff/SFastBuffer.h>
+#include <libstuff/SFluentdLogger.h>
+#include <libstuff/qrf.h>
 #include <libstuff/sqlite3.h>
 
 // Additional headers
@@ -52,7 +55,7 @@
 
 // Common error definitions
 #define S_errno errno
-#define S_NOTINITIALISED ((int)0xFEFEFEFE) // Doesn't exist for Linux
+#define S_NOTINITIALISED ((int) 0xFEFEFEFE) // Doesn't exist for Linux
 #ifdef __APPLE__
 // The above doesn't even build on OS X with C++11 turned on. I don't know why
 // we even have that check, but I'm leaving it and just setting this to INT_MAX
@@ -85,14 +88,20 @@
 #define S_EALREADY EALREADY
 #define S_EPIPE EPIPE
 
-#define S_COOKIE_SEPARATOR ((char)0xFF)
+#define S_COOKIE_SEPARATOR ((char) 0xFF)
 
-thread_local string SThreadLogPrefix;
+thread_local string SThreadLogPrefix{"xxxxxx"};
+thread_local string SThreadLogParam{"we@dont.know"};
 thread_local string SThreadLogName;
+thread_local string SThreadLogCommand;
 thread_local bool isSyncThread;
+thread_local bool isBlockingCommitThread;
 
 // We store the process name passed in `SInitialize` to use in logging.
 thread_local string SProcessName;
+
+// We truncate the logged query size because a huge query once caused a fire: https://github.com/Expensify/Bedrock/pull/1476
+const size_t MAX_LOG_QUERY_SIZE = 200000;
 
 // This is a set of reusable sockets, each with an associated mutex, to allow for parallel logging directly to the
 // syslog socket, rather than going through the syslog() system call, which goes through journald.
@@ -104,10 +113,12 @@ struct sockaddr_un SLogSocketAddr;
 atomic_flag SLogSocketsInitialized = ATOMIC_FLAG_INIT;
 
 // Set to `syslog` or `SSyslogSocketDirect`.
-atomic<void (*)(int priority, const char *format, ...)> SSyslogFunc = &syslog;
+atomic<void (*)(int priority, const char* format, ...)> SSyslogFunc = &syslog;
 
-void SInitialize(const string& threadName, const char* processName) {
+void SInitialize(const string& threadName, const char* processName)
+{
     isSyncThread = false;
+    isBlockingCommitThread = false;
     // This is not really thread safe. It's guaranteed to run only once, because of the atomic flag, but it's not
     // guaranteed that a second caller to `SInitialize` will wait until this block has completed before attempting to
     // use the socket logging variables. This is handled by the fact that we call `SInitialize` in main() which waits
@@ -133,16 +144,17 @@ void SInitialize(const string& threadName, const char* processName) {
 
     // Initialize signal handling
     SLogSetThreadName(threadName);
-    SLogSetThreadPrefix("xxxxxx ");
     SInitializeSignals();
 }
 
 // Thread-local log prefix
-void SLogSetThreadPrefix(const string& logPrefix) {
+void SLogSetThreadPrefix(const string& logPrefix)
+{
     SThreadLogPrefix = logPrefix;
 }
 
-void SLogSetThreadName(const string& logName) {
+void SLogSetThreadName(const string& logName)
+{
     SThreadLogName = logName;
 }
 
@@ -153,7 +165,8 @@ SException::SException(const string& file,
                        const STable& _headers,
                        const string& _body,
                        const bool shouldLogFileAndLine)
-  : _file(file), _line(line), method(_method), headers(_headers), body(_body) {
+    : _file(file), _line(line), method(_method), headers(_headers), body(_body)
+{
     // Build a callstack. We don't convert it to symbols unless someone asks for it later.
     if (generateCallstack) {
         _depth = backtrace(_callstack, CALLSTACK_LIMIT);
@@ -163,11 +176,13 @@ SException::SException(const string& file,
     }
 }
 
-const char* SException::what() const noexcept {
+const char* SException::what() const noexcept
+{
     return method.c_str();
 }
 
-vector<string> SGetCallstack(int depth, void* const* callstack) noexcept {
+vector<string> SGetCallstack(int depth, void* const* callstack) noexcept
+{
     // Symbols for each stack frame.
     char** symbols = nullptr;
     symbols = backtrace_symbols(callstack, depth);
@@ -202,23 +217,27 @@ vector<string> SGetCallstack(int depth, void* const* callstack) noexcept {
     return details;
 }
 
-vector<string> SException::details() const noexcept {
+vector<string> SException::details() const noexcept
+{
     vector<string> stack = SGetCallstack(_depth, _callstack);
-    stack.push_back(string("Initially thrown from: ") + basename((char*)_file.c_str()) + ":" + to_string(_line));
+    stack.push_back(string("Initially thrown from: ") + basename((char*) _file.c_str()) + ":" + to_string(_line));
     return stack;
 }
 
-bool SException::hasStackTrace() const noexcept {
+bool SException::hasStackTrace() const noexcept
+{
     return _depth > 0;
 }
 
-void SException::logStackTrace() const noexcept {
+void SException::logStackTrace() const noexcept
+{
     for (const auto& frame : details()) {
         SINFO(frame);
     }
 }
 
-void SSyslogSocketDirect(int priority, const char *format, ...) {
+void SSyslogSocketDirect(int priority, const char* format, ...)
+{
     int socketError = 0;
     static const size_t MAX_MESSAGE_SIZE = 8 * 1024;
 
@@ -243,15 +262,14 @@ void SSyslogSocketDirect(int priority, const char *format, ...) {
         // and treats them as part of the message.
         string messageHeader = "<" + to_string(8 + priority) + ">" + SProcessName + ": ";
         thread_local char messageBuffer[MAX_MESSAGE_SIZE];
-        strcpy(messageBuffer, messageHeader.c_str());
+        memcpy(messageBuffer, messageHeader.c_str(), min(messageHeader.size(), (size_t) MAX_MESSAGE_SIZE));
         va_list argptr;
         va_start(argptr, format);
         int bytesWritten = vsnprintf(messageBuffer + messageHeader.size(), MAX_MESSAGE_SIZE - messageHeader.size(), format, argptr);
         va_end(argptr);
 
-
         // Assume we send the whole message. We don't do anything to handle message truncation.
-        ssize_t bytesSent = sendto(SLogSocketFD[socketIndex], messageBuffer, bytesWritten + messageHeader.size(), 0, (const struct sockaddr *)&SLogSocketAddr, sizeof(struct sockaddr_un));
+        ssize_t bytesSent = sendto(SLogSocketFD[socketIndex], messageBuffer, bytesWritten + messageHeader.size(), 0, (const struct sockaddr*) &SLogSocketAddr, sizeof(struct sockaddr_un));
         if (bytesSent == -1) {
             socketError = errno;
             close(SLogSocketFD[socketIndex]);
@@ -268,55 +286,101 @@ void SSyslogSocketDirect(int priority, const char *format, ...) {
     }
 }
 
+void SSyslogNoop(int priority, const char* format, ...)
+{
+}
+
+void SFluentdInitialize(const string& host, in_port_t port, const string& tag)
+{
+    SFluentdLogger::tag = tag;
+    SFluentdLogger::instance = make_unique<SFluentdLogger>(host, port);
+}
+
+void SFluentdLog(int priority, const char* typeTag, string&& message, const char* file, int line, const char* function, STable&& params)
+{
+    if (!SFluentdLogger::instance) {
+        return;
+    }
+
+    STable record;
+    record["timestamp"] = to_string(STimeNow());
+    record["source"] = "bedrock";
+    record["request_id"] = SThreadLogPrefix;
+    record["log_param"] = SThreadLogParam;
+    record["command"] = SThreadLogCommand;
+    record["type_tag"] = typeTag;
+    record["thread_name"] = SThreadLogName;
+    record["file"] = file;
+    record["line"] = to_string(line);
+    record["function"] = function;
+    record["message"] = move(message);
+
+    for (auto& [key, value] : params) {
+        record[key] = SIsLogParamWhitelisted(key) ? move(value) : "<REDACTED>";
+    }
+
+    // Forward protocol: [tag, time (seconds), record]
+    string json = "[\"" + SFluentdLogger::tag + "\"," + to_string(time(nullptr)) + "," + SComposeJSONObject(record, true) + "]\n";
+
+    if (!SFluentdLogger::instance->log(priority, move(json))) {
+        // Fallback to syslog if fluentdLogger fails to log
+        syslog(priority, "%s", SComposeJSONObject(record).c_str());
+    }
+}
+
 /////////////////////////////////////////////////////////////////////////////
 // Math stuff
 /////////////////////////////////////////////////////////////////////////////
 
 // --------------------------------------------------------------------------
-string SToHex(uint64_t value, int digits) {
+string SToHex(uint64_t value, int digits)
+{
     // Allocate the string and fill from back to front
     string working;
     working.resize(digits);
     for (int c = digits - 1; c >= 0; --c) {
         // Get the hex digit and add
-        char digit = (char)(value % 16);
+        char digit = (char) (value % 16);
         value /= 16;
         working[c] = (digit < 10 ? '0' + digit : 'A' + (digit - 10));
     }
     return working;
 }
 
-string SToHex(const string& value) {
+string SToHex(string_view value)
+{
     // Fill from front to back
     string working;
     working.reserve(value.size() * 2);
     for (size_t c = 0; c < value.size(); ++c) {
         // Add two digits per byte
-        unsigned char digit = (unsigned char)value[c];
+        unsigned char digit = (unsigned char) value[c];
         working += ((digit >> 4) < 10 ? '0' + (digit >> 4) : 'A' + (digit >> 4) - 10);
         working += ((digit & 0xF) < 10 ? '0' + (digit & 0xF) : 'A' + (digit & 0xF) - 10);
     }
     return working;
 }
 
-string SToHex(uint32_t value) {
+string SToHex(uint32_t value)
+{
     return SToHex(value, 8);
 }
 
 // --------------------------------------------------------------------------
-uint64_t SFromHex(const string& value) {
+uint64_t SFromHex(string_view value)
+{
     // Convert one digit at a time
     uint64_t binValue = 0;
-    for (int c = 0; c < (int)value.size(); ++c) {
+    for (int c = 0; c < (int) value.size(); ++c) {
         // Shift over the previous and add this byte
         binValue <<= 4;
-        if ('0' <= value[c] && value[c] <= '9')
+        if ('0' <= value[c] && value[c] <= '9') {
             binValue += value[c] - '0';
-        else if ('a' <= value[c] && value[c] <= 'f')
+        } else if ('a' <= value[c] && value[c] <= 'f') {
             binValue += value[c] - 'a' + 10;
-        else if ('A' <= value[c] && value[c] <= 'F')
+        } else if ('A' <= value[c] && value[c] <= 'F') {
             binValue += value[c] - 'A' + 10;
-        else {
+        } else {
             // Invalid character, undo shift and done parsing
             binValue >>= 4;
             break;
@@ -325,19 +389,21 @@ uint64_t SFromHex(const string& value) {
     return binValue;
 }
 
-string SStrFromHex(const string& buffer) {
+string SStrFromHex(const string& buffer)
+{
     string retVal;
     retVal.reserve(buffer.size() / 2);
-    for(size_t i = 0; i < buffer.size(); i += 2) {
-        retVal.push_back((char)strtol(buffer.substr(i, 2).c_str(), 0, 16));
+    for (size_t i = 0; i < buffer.size(); i += 2) {
+        retVal.push_back((char) strtol(buffer.substr(i, 2).c_str(), 0, 16));
     }
     return retVal;
 }
 
-string SBase32HexStringFromBase32(const string& buffer) {
+string SBase32HexStringFromBase32(string_view buffer)
+{
     static const char map[] = "QRSTUV\0\0\0\0\0\0\0\0\0""0123456789ABCDEFGHIJKLMNOP";
     static const int mapLength = sizeof(map);
-    string out = buffer;
+    string out = buffer.empty() ? "" : string(buffer);
     int shiftedIndex;
     for (size_t i = 0; i < out.size(); i++) {
         shiftedIndex = out[i] - 50;
@@ -350,7 +416,8 @@ string SBase32HexStringFromBase32(const string& buffer) {
     return out;
 }
 
-string SHexStringFromBase32(const string& buffer) {
+string SHexStringFromBase32(const string& buffer)
+{
     if (buffer.length() % 8 != 0) {
         STHROW("Incorrect string length.");
     }
@@ -367,26 +434,31 @@ string SHexStringFromBase32(const string& buffer) {
 /////////////////////////////////////////////////////////////////////////////
 // String stuff
 /////////////////////////////////////////////////////////////////////////////
-string SToLower(string value) {
+string SToLower(string value)
+{
     transform(value.begin(), value.end(), value.begin(), ::tolower);
     return value;
 }
 
-string SToUpper(string value) {
+string SToUpper(string value)
+{
     transform(value.begin(), value.end(), value.begin(), ::toupper);
     return value;
 }
 
-bool SIContains(const string& lhs, const string& rhs) {
+bool SIContains(const string& lhs, const string& rhs)
+{
     // Case insensitive contains
     return SContains(SToLower(lhs), SToLower(rhs));
 }
 
-bool SStartsWith(const string& haystack, const string& needle) {
-    return SStartsWith(haystack.c_str(), haystack.size(), needle.c_str(), needle.size());
+bool SStartsWith(string_view haystack, string_view needle)
+{
+    return needle.empty() || SStartsWith(haystack.data(), haystack.size(), needle.data(), needle.size());
 }
 
-bool SStartsWith(const char* haystack, size_t haystackSize, const char* needle, size_t needleSize) {
+bool SStartsWith(const char* haystack, size_t haystackSize, const char* needle, size_t needleSize)
+{
     if (haystackSize < needleSize) {
         return false;
     }
@@ -394,87 +466,109 @@ bool SStartsWith(const char* haystack, size_t haystackSize, const char* needle, 
 }
 
 // --------------------------------------------------------------------------
-string STrim(const string& lhs) {
+string STrim(string_view lhs)
+{
     // Just trim off the front and back whitespace
-    if(!lhs.empty()) {
-        const char* front(lhs.data());
-        const char* back(&lhs.back());
-        while(*front && isspace(*front))
-            ++front;
-        while(back > front && isspace(*back))
-            --back;
-        return string(front, ++back);
+    if (lhs.empty()) {
+        return "";
     }
-    return "";
+    size_t front = 0;
+    size_t back = lhs.size();
+    while (front < back && isspace(static_cast<unsigned char>(lhs[front]))) {
+        ++front;
+    }
+    while (back > front && isspace(static_cast<unsigned char>(lhs[back - 1]))) {
+        --back;
+    }
+    return string(lhs.substr(front, back - front));
 }
 
 // --------------------------------------------------------------------------
-string SCollapse(const string& lhs) {
+string SCollapse(string_view lhs)
+{
     // Collapse all whitespace into a single space
     string out;
     out.reserve(lhs.size());
     bool inWhite = false;
-    for (const char* c(lhs.data()); *c; ++c)
-        if (isspace(*c)) {
+    for (const char c : lhs) {
+        if (c == '\0') {
+            break;
+        }
+        if (isspace(static_cast<unsigned char>(c))) {
             // Only add if not already whitespace
-            if (!inWhite)
+            if (!inWhite) {
                 out += ' ';
+            }
             inWhite = true;
         } else {
             // Not whitespace, add
-            out += *c;
+            out += c;
             inWhite = false;
         }
+    }
     return out;
 }
 
 // --------------------------------------------------------------------------
-string SStrip(const string& lhs) {
+string SStrip(string_view lhs)
+{
     // Strip out all non-printable characters
     string working;
     working.reserve(lhs.size());
-    for (const char* c(lhs.data()); *c; ++c)
-        if (isprint(*c))
-            working += *c;
-    return working;
-}
-
-// --------------------------------------------------------------------------
-string SStrip(const string& lhs, const string& chars, bool charsAreSafe) {
-    // Strip out all unsafe characters
-    string working;
-    working.reserve(lhs.size());
-    for (const char* c(lhs.data()); *c; ++c) {
-        // If the characters are in the set and are safe, then add.
-        // Otherwise, if the characters are unsafe but not in the set, still add.
-        bool inSet = (chars.find(*c) != string::npos);
-        if (inSet == charsAreSafe)
-            working += *c;
+    for (const char c : lhs) {
+        if (c == '\0') {
+            break;
+        }
+        if (isprint(static_cast<unsigned char>(c))) {
+            working += c;
+        }
     }
     return working;
 }
 
 // --------------------------------------------------------------------------
-string SEscape(const char* lhs, const string& unsafe, char escaper) {
+string SStrip(string_view lhs, string_view chars, bool charsAreSafe)
+{
+    // Strip out all unsafe characters
+    string working;
+    working.reserve(lhs.size());
+    for (const char c : lhs) {
+        if (c == '\0') {
+            break;
+        }
+        // If the characters are in the set and are safe, then add.
+        // Otherwise, if the characters are unsafe but not in the set, still add.
+        bool inSet = (chars.find(c) != string_view::npos);
+        if (inSet == charsAreSafe) {
+            working += c;
+        }
+    }
+    return working;
+}
+
+// --------------------------------------------------------------------------
+string SEscape(const char* lhs, const string& unsafe, char escaper, size_t length)
+{
     // Escape all unsafe characters
     string working;
-    while (*lhs) {
+    size_t position = 0;
+    while (length ? position < length : *lhs) {
         // Insert an escape if an unsafe characater
         if (unsafe.find(*lhs) != string::npos || *lhs == escaper) {
             // Insert the escape
             const char& c = *lhs;
             working += escaper;
-            if (c == '\b')
+            if (c == '\b') {
                 working += 'b';
-            else if (c == '\f')
+            } else if (c == '\f') {
                 working += 'f';
-            else if (c == '\n')
+            } else if (c == '\n') {
                 working += 'n';
-            else if (c == '\r')
+            } else if (c == '\r') {
                 working += 'r';
-            else if (c == '\t')
+            } else if (c == '\t') {
                 working += 't';
-            else if ((c > 0x00 && c < 0x20) || c == 0x7f) {
+            } else if ((c > 0x00 && c < 0x20) || c == 0x7f) {
                 char utfCode[6] = {0};
                 sprintf(utfCode, "u%04x", c);
                 working += utfCode;
@@ -486,32 +580,33 @@ string SEscape(const char* lhs, const string& unsafe, char escaper) {
             working += *lhs;
         }
         ++lhs;
+        ++position;
     }
     return working;
 }
 
 // --------------------------------------------------------------------------
-string SUnescape(const char* lhs, char escaper) {
+string SUnescape(const char* lhs, char escaper)
+{
     // Fix all escaped values
     string working;
     for (; *lhs; ++lhs) {
         // Insert an escape if an unsafe characater
-        if (*lhs == escaper && *(lhs + 1)) // Make sure there's another
-        {
+        if (*lhs == escaper && *(lhs + 1)) { // Make sure there's another
             // See if the next character is special
             ++lhs; // Skip escaper
             const char& c = *lhs;
-            if (c == 'b')
+            if (c == 'b') {
                 working += '\b';
-            else if (c == 'f')
+            } else if (c == 'f') {
                 working += '\f';
-            else if (c == 'n')
+            } else if (c == 'n') {
                 working += '\n';
-            else if (c == 'r')
+            } else if (c == 'r') {
                 working += '\r';
-            else if (c == 't')
+            } else if (c == 't') {
                 working += '\t';
-            else if (c == 'u' && strlen(lhs + 1) >= 4) {
+            } else if (c == 'u' && strlen(lhs + 1) >= 4) {
                 // Scan the UTF-8 value into an int.
                 // NOTE: JSON only supports 4 hex digits in escaped unicode sequences.
                 char utfCode[5] = {0};
@@ -523,30 +618,28 @@ string SUnescape(const char* lhs, char escaper) {
 
                 // 7 or fewer bits goes straight through
                 if (utfValue <= 0x007f) {
-                    working += (char)utfValue;
+                    working += (char) utfValue;
                     utfValue = 0;
                     additionalBytes = 0;
                 }
-
                 // 8 to 11 bits turns into 2 Byte sequence:
                 // 110x.xxxx 10xx.xxxx
                 else if (utfValue <= 0x07ff) {
                     // UTF-8 2 byte header is 110.
                     // 1100.0000 | Top 5 bits of utfValue
-                    char byte = (char)(0xc0 | (utfValue >> 6));
+                    char byte = (char) (0xc0 | (utfValue >> 6));
                     working += byte;
 
                     // Cancel out the bits we just used.
                     utfValue &= ~(byte << 6);
                     additionalBytes = 1;
                 }
-
                 // 9 to 16 bits turns into 3 Byte sequence:
                 // 1110.xxxx 10xx.xxxx 10xx.xxxx
                 else if (utfValue <= 0xffff) {
                     // UTF-8 3 byte header is 1110.
                     // 1110.0000 | Top 4 bits of utfValue.
-                    char byte = (char)(0xe0 | (utfValue >> 12));
+                    char byte = (char) (0xe0 | (utfValue >> 12));
                     working += byte;
 
                     // Cancel out the bits we just used.
@@ -568,80 +661,107 @@ string SUnescape(const char* lhs, char escaper) {
                     utfChar = byte + utfChar;
                 }
                 working += utfChar;
-            } else
+            } else {
                 working += c;
+            }
         }
-
         // Insert as normal
-        else
+        else {
             working += *lhs;
+        }
     }
     return working;
 }
 
 // --------------------------------------------------------------------------
-string SReplace(const string& value, const string& find, const string& replace) {
-    // What are you trying to pull sending an empty string here?
-    if (find.empty())
-        return value;
-
-    // Keep going until we find no more
-    string out;
-    out.reserve(value.size());
-    size_t skip = 0;
-    while (true) {
-        // Look for the next match
-        size_t pos = value.find(find, skip);
-        if (pos == string::npos) {
-            // Add the rest and done
-            out += value.substr(skip);
-            return out;
-        }
-
-        // Replace
-        out += value.substr(skip, pos - skip);
-        out += replace;
-        skip = pos + find.size();
+string SReplace(string_view value, string_view find, string_view replace)
+{
+    if (value.empty()) {
+        return "";
     }
-}
+    // What are you trying to pull sending an empty string here?
+    if (find.empty()) {
+        return string(value);
+    }
 
-// --------------------------------------------------------------------------
-string SReplaceAllBut(const string& value, const string& safeChars, char replaceChar) {
-    // Loop across the string and replace any invalid character
+    // Look for first match
+    size_t pos = value.find(find);
+    if (pos == string_view::npos) {
+        // No matches, return original
+        return string(value);
+    }
+
+    // Reserve a reasonable size (use value.size() as minimum, will grow if needed)
     string out;
-    out.reserve(value.size());
-    for (const char* c(value.data()); *c; ++c)
-        if (safeChars.find(*c) != string::npos)
-            out += *c;
-        else
-            out += replaceChar;
+    out.reserve(value.size() + (replace.size() > find.size() ? replace.size() - find.size() : 0));
+
+    // Build output string in single pass
+    size_t lastPos = 0;
+    do
+    {
+        // Append text before match without copying it into a temporary string
+        out.append(value.substr(lastPos, pos - lastPos));
+        out.append(replace);
+        lastPos = pos + find.size();
+        pos = value.find(find, lastPos);
+    } while (pos != string_view::npos);
+
+    // Append remaining text
+    out.append(value.substr(lastPos));
     return out;
 }
 
 // --------------------------------------------------------------------------
-string SReplaceAll(const string& value, const string& unsafeChars, char replaceChar) {
-    // Loop across the string and replace any invalid character
-    string out;
-    out.reserve(value.size());
-    for (const char* c(value.data()); *c; ++c)
-        if (unsafeChars.find(*c) == string::npos)
-            out += *c;
-        else
-            out += replaceChar;
+string SReplaceAllBut(string_view value, string_view safeChars, char replaceChar)
+{
+    // Build a lookup table for O(1) character checking
+    bool isSafe[256] = {false};
+    for (unsigned char c : safeChars) {
+        isSafe[c] = true;
+    }
+
+    // Pre-size output string and write directly (output size = input size)
+    string out(value.size(), '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        out[i] = isSafe[c] ? value[i] : replaceChar;
+    }
     return out;
 }
 
 // --------------------------------------------------------------------------
-int SStateNameToInt(const char* states[], const string& stateName, unsigned int numStates) {
+string SReplaceAll(string_view value, string_view unsafeChars, char replaceChar)
+{
+    // Build a lookup table for O(1) character checking
+    bool isUnsafe[256] = {false};
+    for (unsigned char c : unsafeChars) {
+        isUnsafe[c] = true;
+    }
+
+    // Pre-size output string and write directly (output size = input size)
+    string out(value.size(), '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        out[i] = isUnsafe[c] ? replaceChar : value[i];
+    }
+    return out;
+}
+
+// --------------------------------------------------------------------------
+int SStateNameToInt(const char* states[], string_view stateName, unsigned int numStates)
+{
     // Converts an array of state names back to the index
-    for (int i = 0; i < (int)numStates; i++)
-        if (SIEquals(states[i], stateName))
+    for (int i = 0; i < (int) numStates; i++) {
+        if (SIEquals(states[i], stateName)) {
             return i;
+        }
+    }
     return -1;
 }
 
 // --------------------------------------------------------------------------
-bool SConstantTimeEquals(const string& secret, const string& userInput) {
+bool SConstantTimeEquals(string_view secret, string_view userInput)
+{
     // If one (and only one) of the parameters is zero length, fail now.  This
     // leaks no timing information and keeps us from having to worry about
     // dividing by zero below.
@@ -661,13 +781,15 @@ bool SConstantTimeEquals(const string& secret, const string& userInput) {
 }
 
 // --------------------------------------------------------------------------
-bool SConstantTimeIEquals(const string& secret, const string& userInput) {
+bool SConstantTimeIEquals(const string& secret, const string& userInput)
+{
     // Case insensitive comparison
     return SConstantTimeEquals(SToLower(secret), SToLower(userInput));
 }
 
 // --------------------------------------------------------------------------
-list<int64_t> SParseIntegerList(const string& value, char separator) {
+list<int64_t> SParseIntegerList(string_view value, char separator)
+{
     list<int64_t> valueList;
     list<string> strings = SParseList(value, separator);
     for (string str : strings) {
@@ -677,7 +799,8 @@ list<int64_t> SParseIntegerList(const string& value, char separator) {
 }
 
 // --------------------------------------------------------------------------
-set<int64_t> SParseIntegerSet(const string& value, char separator) {
+set<int64_t> SParseIntegerSet(string_view value, char separator)
+{
     set<int64_t> valueSet;
     list<string> strings = SParseList(value, separator);
     for (const string& str : strings) {
@@ -687,7 +810,8 @@ set<int64_t> SParseIntegerSet(const string& value, char separator) {
 }
 
 // --------------------------------------------------------------------------
-vector<int64_t> SParseIntegerVector(const string& value, char separator) {
+vector<int64_t> SParseIntegerVector(string_view value, char separator)
+{
     vector<int64_t> valueVector;
     list<string> strings = SParseList(value, separator);
     for (const string& str : strings) {
@@ -697,44 +821,47 @@ vector<int64_t> SParseIntegerVector(const string& value, char separator) {
 }
 
 // --------------------------------------------------------------------------
-bool SParseList(const char* ptr, list<string>& valueList, char separator) {
+bool SParseList(string_view value, list<string>& valueList, char separator)
+{
     // Clear the input
     valueList.clear();
 
     // Walk across the string and break into comma/whitespace delimited substrings
     string component;
-    while (*ptr) {
-        // Is this the start of a new string?  If so, ignore to trim leading whitespace.
-        if (component.empty() && *ptr == ' ') {
+    for (const char character : value) {
+        if (character == '\0') {
+            break;
         }
 
+        // Is this the start of a new string?  If so, ignore to trim leading whitespace.
+        if (component.empty() && character == ' ') {
+        }
         // Is this a delimiter?  If so, let's add our current component to the list and start a new one
-        else if (*ptr == separator) {
+        else if (character == separator) {
             // Only add if the component is non-empty
-            if (!component.empty())
+            if (!component.empty()) {
                 valueList.push_back(component);
+            }
             component.clear();
         }
-
         // Otherwise, add to the working component
         else {
-            component += *ptr;
+            component += character;
         }
-
-        // Finally, go to the next character
-        ++ptr;
     }
 
     // Reached the end of the string; if we are working on a component, add it
-    if (!component.empty())
+    if (!component.empty()) {
         valueList.push_back(component);
+    }
 
     // Return if we were able to find anything
-    return (!component.empty());
+    return !component.empty();
 }
 
 // --------------------------------------------------------------------------
-set<string> SParseSet(const string& value, char separator) {
+set<string> SParseSet(string_view value, char separator)
+{
     set<string> valueSet;
     list<string> strings = SParseList(value, separator);
     for (const string& str : strings) {
@@ -743,7 +870,8 @@ set<string> SParseSet(const string& value, char separator) {
     return valueSet;
 }
 
-STable SParseCommandLine(int argc, char* argv[]) {
+STable SParseCommandLine(int argc, char* argv[])
+{
     // Just walk across and find the pairs, then put the remainder on a list in the method
     STable results;
     string name;
@@ -781,23 +909,27 @@ STable SParseCommandLine(int argc, char* argv[]) {
 // Network stuff
 /////////////////////////////////////////////////////////////////////////////
 // --------------------------------------------------------------------------
-const char* _SParseHTTP_GetUpToNext(const char* start, const char* lineEnd, char separator, string& out) {
+const char* _SParseHTTP_GetUpToNext(const char* start, const char* lineEnd, char separator, string& out)
+{
     // Trim leading whitespace
-    while (*start == ' ')
+    while (*start == ' ') {
         ++start;
+    }
 
     // Look for the separator
     const char* end = start;
-    while ((end < lineEnd) && (*end != separator))
+    while ((end < lineEnd) && (*end != separator)) {
         ++end;
+    }
     const char* separatorPos = end;
 
     // Found the separator, trim off any trailing whitespace
-    while (*(end - 1) == ' ')
+    while (*(end - 1) == ' ') {
         --end;
+    }
 
     // If there's anything left, that's the output
-    int length = (int)(end - start);
+    int length = (int) (end - start);
     if (length > 0) {
         // Found, output
         out.resize(length);
@@ -809,13 +941,16 @@ const char* _SParseHTTP_GetUpToNext(const char* start, const char* lineEnd, char
 }
 
 // --------------------------------------------------------------------------
-void _SParseHTTP_GetUpToEnd(const char* start, const char* end, string& out) {
+void _SParseHTTP_GetUpToEnd(const char* start, const char* end, string& out)
+{
     // Get everything up to the end of the line, triming leading and trailing whitespace
-    while (*start == ' ')
+    while (*start == ' ') {
         ++start;
-    while (*(end - 1) == ' ')
+    }
+    while (*(end - 1) == ' ') {
         --end;
-    int length = (int)(end - start);
+    }
+    int length = (int) (end - start);
     if (length > 0) {
         // Copy the output
         out.resize(length);
@@ -824,7 +959,20 @@ void _SParseHTTP_GetUpToEnd(const char* start, const char* end, string& out) {
 }
 
 // --------------------------------------------------------------------------
-int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& nameValueMap, string& content) {
+void SSetHTTPHeader(STable& headers, const string& name, string_view value)
+{
+    // SComposeHTTP uses this separator to write each Set-Cookie value as a separate header.
+    auto existing = headers.find(name);
+    if (existing != headers.end() && SIEquals(name, "Set-Cookie")) {
+        existing->second += S_COOKIE_SEPARATOR;
+        existing->second.append(value);
+    } else {
+        headers[name] = SUnescape(string(value));
+    }
+}
+
+int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& nameValueMap, string& content)
+{
     // Clear the output
     methodLine.clear();
     nameValueMap.clear();
@@ -839,8 +987,9 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
     while (lineStart < inputEnd) {
         // Find the end of the line
         const char* lineEnd = lineStart;
-        while ((lineEnd < inputEnd) && (*lineEnd != '\r') && (*lineEnd != '\n'))
+        while ((lineEnd < inputEnd) && (*lineEnd != '\r') && (*lineEnd != '\n')) {
             ++lineEnd;
+        }
         if (lineEnd >= inputEnd) {
             // Couldn't find end of line; couldn't complete parsing.
             methodLine.clear();
@@ -863,8 +1012,9 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                     SASSERTWARN(lastChunkFound);
                     const char* parseEnd = lineEnd;
                     int numEOLs = 2;
-                    while (parseEnd < inputEnd && (*parseEnd == '\r' || *parseEnd == '\n') && numEOLs--)
+                    while (parseEnd < inputEnd && (*parseEnd == '\r' || *parseEnd == '\n') && numEOLs--) {
                         ++parseEnd;
+                    }
 
                     // The SData object we've generated is not chunked, we remove this header as it does not describe the state of this request.
                     // We add back a Content-Length header to make this request into a canonical format as it's length is known.
@@ -873,18 +1023,18 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                     // so if we remove one, we add back the other to communicate this to the caller.
                     nameValueMap.erase("Transfer-Encoding");
                     nameValueMap["Content-Length"] = SToStr(content.size());
-                    return (int)(parseEnd - buffer);
+                    return (int) (parseEnd - buffer);
                 }
-
                 // If not processing a chunked body, then finish up.
                 else if (it == nameValueMap.end() || !SIEquals(it->second, "chunked")) {
                     // We have a method -- we're done.  Figure out the end of the message
                     // by consuming up to 2 EOL characters, then return the total length.
                     const char* parseEnd = lineEnd;
                     int numEOLs = 2;
-                    while (parseEnd < inputEnd && (*parseEnd == '\r' || *parseEnd == '\n') && numEOLs--)
+                    while (parseEnd < inputEnd && (*parseEnd == '\r' || *parseEnd == '\n') && numEOLs--) {
                         ++parseEnd;
-                    int headerLength = (int)(parseEnd - buffer);
+                    }
+                    int headerLength = (int) (parseEnd - buffer);
 
                     // If there's a Content-Length (including a Content-Length of 0), we will parse that much data.
                     // Otherwise, we just parse everything that's left, as we have no other reasonable options.
@@ -897,7 +1047,7 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                     }
 
                     // There is a content length -- if we don't have enough, then cancel the parse.
-                    if ((int)(length - headerLength) < contentLength) {
+                    if ((int) (length - headerLength) < contentLength) {
                         // Insufficient content
                         methodLine.clear();
                         nameValueMap.clear();
@@ -908,12 +1058,12 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                     // We have enough data -- copy it and return the full length
                     content.resize(contentLength);
                     memcpy(&content[0], parseEnd, contentLength);
-                    return (headerLength + contentLength);
+                    return headerLength + contentLength;
                 }
-
                 // Otherwise, we start on a chunked body.
-                else
+                else {
                     isChunked = true;
+                }
             }
         } else {
             // Not blank.  Is this the method line?
@@ -923,7 +1073,6 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                 _SParseHTTP_GetUpToEnd(lineStart, lineEnd, methodLine);
                 isHeaderOrFooter = false;
             }
-
             // Is it a new chunk?
             else if (isChunked) {
                 // Get the chunk length and ignore the optional stuff after the optional semicolon.
@@ -935,7 +1084,7 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                 if (SREMatch("^[a-fA-F0-9]{1,8}$", hexChunkLength)) {
                     // Get the chunk length.
                     isHeaderOrFooter = false;
-                    int chunkLength = (int)SFromHex(hexChunkLength);
+                    int chunkLength = (int) SFromHex(hexChunkLength);
                     if (chunkLength) {
                         // Verify that we can get the entire chunk.
                         const char* chunkStart = lineEnd + 2; // skipping the \r\n.
@@ -953,13 +1102,14 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                         content.resize(contentLength + chunkLength);
                         memcpy(&content[contentLength], chunkStart, chunkLength);
                         lineEnd = chunkEnd;
-                    } else
+                    } else {
                         lastChunkFound = true;
+                    }
                 }
-
                 // Else it is a footer which should be treated just like a header.  Set it again for clarity.
-                else
+                else {
                     isHeaderOrFooter = true;
+                }
             }
 
             // More headers.
@@ -968,10 +1118,11 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                 if (isspace(*lineStart)) {
                     // Starts with whitespace -- if we have a name, add it to the end of the last
                     // value.  Otherwise, add it to the end of the method.
-                    if (!name.empty())
-                        SAppend(nameValueMap[name], lineStart, (int)(lineEnd - lineStart));
-                    else
-                        SAppend(methodLine, lineStart, (int)(lineEnd - lineStart));
+                    if (!name.empty()) {
+                        SAppend(nameValueMap[name], lineStart, (int) (lineEnd - lineStart));
+                    } else {
+                        SAppend(methodLine, lineStart, (int) (lineEnd - lineStart));
+                    }
                 } else {
                     // Parse name/value pair.  Name is everything up to the ':'
                     const char* nameEnd = _SParseHTTP_GetUpToNext(lineStart, lineEnd, ':', name);
@@ -980,27 +1131,13 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
                         // triming leading and trailing whitespace.
                         const char* valueStart = nameEnd + 1;
                         const char* valueEnd = lineEnd;
-                        while (*valueStart == ' ')
+                        while (*valueStart == ' ') {
                             ++valueStart;
-                        while (*(valueEnd - 1) == ' ')
-                            --valueEnd;
-                        int valueLength = (int)(valueEnd - valueStart);
-                        string value;
-                        if (valueLength > 0) {
-                            // Copy the value
-                            value.resize(valueLength);
-                            memcpy(&value[0], valueStart, valueLength);
                         }
-
-                        // Store the result.  If there's something already
-                        // there just override, with the exception of
-                        // Set-Cookie: generate a crappy list with 0xFF
-                        // separation.  (See SComposeHTTP for explanation.)
-                        STable::iterator it = nameValueMap.find(name);
-                        if (it == nameValueMap.end() || !SIEquals(name, "Set-Cookie"))
-                            nameValueMap[name] = SUnescape(value); // strip any slash-escaping
-                        else
-                            nameValueMap[name] = it->second + S_COOKIE_SEPARATOR + value;
+                        while (*(valueEnd - 1) == ' ') {
+                            --valueEnd;
+                        }
+                        SSetHTTPHeader(nameValueMap, name, valueStart < valueEnd ? string_view(valueStart, valueEnd - valueStart) : string_view());
                     }
                 }
             }
@@ -1008,16 +1145,17 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
 
         // Consume the end of the line -- accept \r\n, \n\r, \r, or \n.  But *not* \n\n (that's two endings)
         lineStart = lineEnd; // Advance past the parsed line to the line ending
-        if (inputEnd - lineStart >= 2 && lineStart[0] == '\r' && lineStart[1] == '\n')
+        if (inputEnd - lineStart >= 2 && lineStart[0] == '\r' && lineStart[1] == '\n') {
             lineStart += 2;
-        else if (inputEnd - lineStart >= 2 && lineStart[0] == '\n' && lineStart[1] == '\r')
+        } else if (inputEnd - lineStart >= 2 && lineStart[0] == '\n' && lineStart[1] == '\r') {
             lineStart += 2;
-        else if (lineStart[0] == '\n')
+        } else if (lineStart[0] == '\n') {
             ++lineStart;
-        else if (lineStart[0] == '\r')
+        } else if (lineStart[0] == '\r') {
             ++lineStart;
-        else
+        } else {
             SWARN("How did we get here?");
+        }
     }
 
     // Reached the end of the input and haven't finished parsing the header
@@ -1028,7 +1166,8 @@ int SParseHTTP(const char* buffer, size_t length, string& methodLine, STable& na
 }
 
 // --------------------------------------------------------------------------
-bool SParseRequestMethodLine(const string& methodLine, string& method, string& uri) {
+bool SParseRequestMethodLine(const string& methodLine, string& method, string& uri)
+{
     // Clear the input
     method.clear();
     uri.clear();
@@ -1038,11 +1177,12 @@ bool SParseRequestMethodLine(const string& methodLine, string& method, string& u
     const char* end = start + methodLine.size();
     const char* methodEnd = _SParseHTTP_GetUpToNext(start, end, ' ', method);
     _SParseHTTP_GetUpToNext(methodEnd + 1, end, ' ', uri);
-    return (!method.empty() && !uri.empty());
+    return !method.empty() && !uri.empty();
 }
 
 // --------------------------------------------------------------------------
-bool SParseResponseMethodLine(const string& methodLine, string& protocol, int& code, string& reason) {
+bool SParseResponseMethodLine(const string& methodLine, string& protocol, int& code, string& reason)
+{
     // Clear the input
     code = 0;
     reason.clear();
@@ -1055,42 +1195,44 @@ bool SParseResponseMethodLine(const string& methodLine, string& protocol, int& c
     const char* codeEnd = _SParseHTTP_GetUpToNext(protocolEnd + 1, end, ' ', codeStr);
     _SParseHTTP_GetUpToEnd(codeEnd + 1, end, reason);
     code = atoi(codeStr.c_str());
-    return (code && !reason.empty());
+    return code && !reason.empty();
 }
 
 // --------------------------------------------------------------------------
-int _SDecodeURIChar(const char* buffer, int length, string& out) {
+int _SDecodeURIChar(const char* buffer, int length, string& out)
+{
     // No decoding if the buffer is too small or not encoded
     if (*buffer != '%' || length < 3) {
         // No decoding, just consume one character
-        if (*buffer == '+')
+        if (*buffer == '+') {
             out += ' ';
-        else
+        } else {
             out += *buffer;
+        }
         return 1;
     }
 
     // Decode three characters
     char outChar = 0;
-    if (SWITHIN('0', buffer[1], '9'))
+    if (SWITHIN('0', buffer[1], '9')) {
         outChar |= (buffer[1] - '0' + 0) << 4;
-    else if (SWITHIN('a', buffer[1], 'f'))
+    } else if (SWITHIN('a', buffer[1], 'f')) {
         outChar |= (buffer[1] - 'a' + 10) << 4;
-    else if (SWITHIN('A', buffer[1], 'F'))
+    } else if (SWITHIN('A', buffer[1], 'F')) {
         outChar |= (buffer[1] - 'A' + 10) << 4;
-    else {
+    } else {
         // Invalid -- not sure what's going on.  Cancel decode.
         out += "%";
         out += buffer[1];
         return 2;
     }
-    if (SWITHIN('0', buffer[2], '9'))
+    if (SWITHIN('0', buffer[2], '9')) {
         outChar |= (buffer[2] - '0' + 0);
-    else if (SWITHIN('a', buffer[2], 'f'))
+    } else if (SWITHIN('a', buffer[2], 'f')) {
         outChar |= (buffer[2] - 'a' + 10);
-    else if (SWITHIN('A', buffer[2], 'F'))
+    } else if (SWITHIN('A', buffer[2], 'F')) {
         outChar |= (buffer[2] - 'A' + 10);
-    else {
+    } else {
         // Invalid -- not sure what's going on.  Cancel decode.
         out += "%";
         out += buffer[1];
@@ -1103,19 +1245,22 @@ int _SDecodeURIChar(const char* buffer, int length, string& out) {
     return 3;
 }
 
-bool SParseURI(const string& uri, string& host, string& path) {
-    return SParseURI(uri.c_str(), (int)uri.size(), host, path);
+bool SParseURI(const string& uri, string& host, string& path)
+{
+    return SParseURI(uri.c_str(), (int) uri.size(), host, path);
 }
 
-bool SParseURI(const char* buffer, int length, string& host, string& path) {
+bool SParseURI(const char* buffer, int length, string& host, string& path)
+{
     // Clear the output
     host.clear();
     path.clear();
 
     // Skip the protocol
-    if (strncmp(buffer, "http://", strlen("http://")) && strncmp(buffer, "https://", strlen("https://")))
+    if (strncmp(buffer, "http://", strlen("http://")) && strncmp(buffer, "https://", strlen("https://"))) {
         return false; // Invalid URL
-    int header = (int)(strstr(buffer, "//") - buffer) + 2;
+    }
+    int header = (int) (strstr(buffer, "//") - buffer) + 2;
     buffer += header;
     length -= header;
 
@@ -1141,11 +1286,13 @@ bool SParseURI(const char* buffer, int length, string& host, string& path) {
     return true; // Success
 }
 
-bool SParseURIPath(const string& uri, string& path, STable& nameValueMap) {
-    return SParseURIPath(uri.c_str(), (int)uri.size(), path, nameValueMap);
+bool SParseURIPath(const string& uri, string& path, STable& nameValueMap)
+{
+    return SParseURIPath(uri.c_str(), (int) uri.size(), path, nameValueMap);
 }
 
-bool SParseURIPath(const char* buffer, int length, string& path, STable& nameValueMap) {
+bool SParseURIPath(const char* buffer, int length, string& path, STable& nameValueMap)
+{
     // Clear the output
     path.clear();
     nameValueMap.clear();
@@ -1199,13 +1346,40 @@ bool SParseURIPath(const char* buffer, int length, string& path, STable& nameVal
 }
 
 // --------------------------------------------------------------------------
-void SComposeHTTP(string& buffer, const string& methodLine, const STable& nameValueMap, const string& content) {
+void SComposeHTTP(string& buffer, const string& methodLine, const STable& nameValueMap, const string& content)
+{
     bool tryGzip = false;
 
     // Just walk across and compose a valid HTTP-like message
     buffer.clear();
-    buffer += methodLine + "\r\n";
+
+    // Validate methodLine before adding it to the buffer to avoid control characters
+    bool invalidCharsInMethodLine = false;
+    for (const unsigned char c : methodLine) {
+        if (c != 9 && (c < 32 || c == 127)) {
+            invalidCharsInMethodLine = true;
+        }
+    }
+    string methodLineToUse;
+    if (invalidCharsInMethodLine) {
+        methodLineToUse = SEncodeURIComponent(methodLine, true);
+    } else {
+        methodLineToUse = methodLine;
+    }
+
+    buffer += methodLineToUse + "\r\n";
+
+    // Keep the requestID ahead of potentially large request parameters.
+    const auto requestID = nameValueMap.find("requestID");
+    if (requestID != nameValueMap.end()) {
+        buffer += requestID->first + ": " + SEscape(requestID->second, "\r\n\t") + "\r\n";
+    }
+
     for (pair<string, string> item : nameValueMap) {
+        if (SIEquals("requestID", item.first)) {
+            continue;
+        }
+
         if (SIEquals("Set-Cookie", item.first)) {
             // Parse this list and generate a separate cookie for each.
             // Technically, this shouldn't be necessary: RFC2109 section 4.2.2
@@ -1242,7 +1416,8 @@ void SComposeHTTP(string& buffer, const string& methodLine, const STable& nameVa
 }
 
 // --------------------------------------------------------------------------
-string SComposePOST(const STable& nameValueMap) {
+string SComposePOST(const STable& nameValueMap)
+{
     // Accumulate and convert
     ostringstream out;
     for (pair<string, string> item : nameValueMap) {
@@ -1266,63 +1441,63 @@ string SComposePOST(const STable& nameValueMap) {
 }
 
 // --------------------------------------------------------------------------
-bool SParseHost(const string& host, string& domain, uint16_t& port) {
+bool SParseHost(string_view host, string& domain, uint16_t& port)
+{
     // Split around the ':'
     domain = SBefore(host, ":");
     const string& portStr = SAfter(host, ":");
-    if (domain.empty() || portStr.empty())
+    if (domain.empty() || portStr.empty()) {
         return false; // Invalid host
-
+    }
     // Make sure the second part is a valid 16-bit host
     int portInt = atoi(portStr.c_str());
-    if (portInt < 0 || portInt > 65535)
+    if (portInt < 0 || portInt > 65535) {
         return false; // Invalid port
-
+    }
     // Downcast and return success
-    port = (uint16_t)portInt;
+    port = (uint16_t) portInt;
     return true;
 }
 
 // --------------------------------------------------------------------------
-string SEncodeURIComponent(const string& value) {
+string SEncodeURIComponent(string_view value, bool keepSpaces)
+{
     // Construct an encoded version.  According to:
     // http://developer.mozilla.org/en/docs/Core_JavaScript_1.5_Reference:Global_Functions:encodeURIComponent
     // it "escapes all characters except the following: alphabetic, decimal digits, - _ . ! ~ * ' ( )"
     const char* hexChars = "0123456789ABCDEF";
     string working;
-    for (int c = 0; c < (int)value.size(); ++c) {
-        // Test this character
-        char ch = value[c];
+    for (const char8_t ch : value) {
         // Why isn't this just isalnum(ch)?
         // http://cplusplus.com/reference/clibrary/cctype/isalnum/
-        if (SWITHIN('a', ch, 'z') || SWITHIN('A', ch, 'Z') || SWITHIN('0', ch, '9'))
+        if (SWITHIN('a', ch, 'z') || SWITHIN('A', ch, 'Z') || SWITHIN('0', ch, '9')) {
             working += ch;
-        else
+        } else {
             switch (ch) {
-            case ' ':
-                // Unsafe character, replace
-                working += '+';
-                break;
+                case ' ':
+                    working += keepSpaces ? ' ' : '+';
+                    break;
 
-            case '-':
-            case '_':
-            case '.':
-            case '!':
-            case '~':
-            case '*':
-            case '(':
-            case ')':
-                // Safe character
-                working += ch;
-                break;
+                case '-':
+                case '_':
+                case '.':
+                case '!':
+                case '~':
+                case '*':
+                case '(':
+                case ')':
+                    // Safe character
+                    working += ch;
+                    break;
 
-            default:
-                // Unsafe character, escape
-                working += '%';
-                working += hexChars[ch >> 4];
-                working += hexChars[ch & 0xF];
-                break;
+                default:
+                    // Unsafe character, escape
+                    working += '%';
+                    working += hexChars[ch >> 4];
+                    working += hexChars[ch & 0xF];
+                    break;
             }
+        }
     }
 
     // Done
@@ -1330,7 +1505,8 @@ string SEncodeURIComponent(const string& value) {
 }
 
 // --------------------------------------------------------------------------
-string SDecodeURIComponent(const char* buffer, int length) {
+string SDecodeURIComponent(const char* buffer, int length)
+{
     // Walk across and decode
     string working;
     while (length > 0) {
@@ -1343,57 +1519,65 @@ string SDecodeURIComponent(const char* buffer, int length) {
 }
 
 // --------------------------------------------------------------------------
-extern const char* _SParseJSONValue(const char* ptr, const char* end, string& value, bool populateValue);
-
-string SToJSON(const int64_t value, const bool forceString) {
+string SToJSON(const int64_t value, const bool forceString)
+{
     return SToJSON(to_string(value), forceString);
 }
 
-string SToJSON(const string& value, const bool forceString) {
+string SToJSON(const string& value, const bool forceString)
+{
     // Is it an integer?
     if (SToStr(SToInt64(value.c_str())) == value) {
         return value;
     }
     // Is it a float? (Must be finite - JSON doesn't support NaN/infinity)
     float floatValue = SToFloat(value.c_str());
-    if (std::isfinite(floatValue) && SToStr(floatValue) == value) {
+    if (isfinite(floatValue) && SToStr(floatValue) == value) {
         return value;
     }
 
     // Is it boolean?
-    if (SIEquals(value, "true"))
+    if (SIEquals(value, "true")) {
         return "true";
-    if (SIEquals(value, "false"))
+    }
+    if (SIEquals(value, "false")) {
         return "false";
+    }
 
     // Is it null?
-    if (SIEquals(value, "null"))
+    if (SIEquals(value, "null")) {
         return "null";
+    }
 
     // Is it already a JSON array or object?
     if (!forceString && value.size() >= 2 &&
         ((value[0] == '[' && value[value.size() - 1] == ']') || (value[0] == '{' && value[value.size() - 1] == '}'))) {
-        // If we can parse it, then return the array or object.
-        string ignore;
-        const char* ptr = value.c_str();
-        const char* end = ptr + value.size();
-        const char* parseEnd = _SParseJSONValue(ptr, end, ignore, false);
-        if (parseEnd == end) // Parsed it all.
-            return value;
+        // Preserve the original formatting when the shared parser accepts the complete value.
+        // Reject embedded NULs so the parser cannot accept just a valid prefix.
+        if (value.find('\0') == string::npos) {
+            try {
+                JSON::Value::parse(value);
+                return value;
+            } catch (const JSON::InvalidArgument&) {
+                // Invalid JSON is escaped as a string below.
+            }
+        }
     }
 
     // Otherwise, it's a string -- escape and return
     // We need to escape all control characters in the string, not just the white-space control characters.
-    return "\"" + SEscape(value,     "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
-                                 "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f\"\\/",
-                          '\\') +
-           "\"";
+    const string escaped = SEscape(value.c_str(), "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+                                         "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f\"\\/",
+                                   '\\', value.size());
+    return "\"" + SReplace(escaped, string(1, '\0'), "\\u0000") + "\"";
 }
 
 // --------------------------------------------------------------------------
-string SComposeJSONObject(const STable& nameValueMap, const bool forceString) {
-    if (nameValueMap.empty())
+string SComposeJSONObject(const STable& nameValueMap, const bool forceString)
+{
+    if (nameValueMap.empty()) {
         return "{}";
+    }
     string working = "{";
     for (pair<string, string> item : nameValueMap) {
         working += "\"" + item.first + "\":" + SToJSON(item.second, forceString) + ",";
@@ -1404,275 +1588,16 @@ string SComposeJSONObject(const STable& nameValueMap, const bool forceString) {
 }
 
 // --------------------------------------------------------------------------
-#define _JSONWS()                                                                                                      \
-    do {                                                                                                               \
-        while (ptr < end && isspace(*ptr))                                                                             \
-            ++ptr;                                                                                                     \
-        if (ptr >= end)                                                                                                \
-            return ptr;                                                                                                \
-    } while (0)
-#define _JSONTEST(_CH_)                                                                                                \
-    do {                                                                                                               \
-        if (ptr >= end || *ptr != _CH_) {                                                                              \
-            if (ptr >= end)                                                                                            \
-                SDEBUG("Expecting: '" << _CH_ << "', found 'eol'");                                                    \
-            else                                                                                                       \
-                SDEBUG("Expecting: '" << _CH_ << "', found '" << ptr << "'");                                          \
-            return NULL;                                                                                               \
-        }                                                                                                              \
-        ++ptr;                                                                                                         \
-    } while (0)
-#define _JSONASSERTPTR()                                                                                               \
-    do {                                                                                                               \
-        if (ptr == NULL)                                                                                               \
-            return NULL;                                                                                               \
-    } while (0)
-//#define _JSONLOG( ) do { cout << __LINE__ << ": " << ptr << endl; } while(0)
-#define _JSONLOG()                                                                                                     \
-    do {                                                                                                               \
-    } while (0)
-const char* _SParseJSONString(const char* ptr, const char* end, string& out, bool populateOut) {
-    SASSERT(ptr && end);
-    SASSERT(*ptr);
-    _JSONLOG();
-    // Walk across and find the end quote
-    _JSONWS();
-    _JSONTEST('"');
-    const char* strStart = ptr;
-    for (; ptr < end && *ptr; ++ptr) {
-        // Found the end of this string
-        if (*ptr == '"')
-            break;
-
-        // We want to skip all escaped characters so we don't mistakenly count
-        // an escaped double-quote as the actual end.
-        else if (*ptr == '\\')
-            ++ptr;
-    }
-    _JSONTEST('"');
-
-    if (populateOut) {
-        string strOut(strStart, ptr - strStart - 1);
-        out += SUnescape(strOut.c_str(), '\\');
-    }
-    return ptr;
-}
-
-// --------------------------------------------------------------------------
-const char* _SParseJSONArray(const char* ptr, const char* end, list<string>& out, bool populateOut) {
-    SASSERT(ptr && end);
-    SASSERT(*ptr);
-    _JSONLOG();
-    // Walk across the array
-    _JSONWS();
-    _JSONTEST('[');
-    _JSONWS();
-    if (*ptr == ']')
-        return ptr + 1; // Empty array
-    while (true) {
-        // Find the value
-        _JSONWS();
-        string value;
-        ptr = _SParseJSONValue(ptr, end, value, populateOut);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        if (populateOut)
-            out.push_back(value);
-        _JSONLOG();
-
-        // See if we're done
-        _JSONWS();
-        if (*ptr == ']')
-            return ptr + 1; // Done
-        _JSONTEST(',');
-    }
-}
-
-// --------------------------------------------------------------------------
-const char* _SParseJSONObject(const char* ptr, const char* end, STable& out, bool populateOut) {
-    SASSERT(ptr && end);
-    SASSERT(*ptr);
-    _JSONLOG();
-    // Walk across the name value table
-    _JSONWS();
-    _JSONTEST('{');
-    _JSONWS();
-    if (*ptr == '}')
-        return ptr + 1; // Empty object
-    while (true) {
-        // Find the name
-        _JSONWS();
-        string name;
-        ptr = _SParseJSONString(ptr, end, name, populateOut);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        _JSONWS();
-        _JSONTEST(':');
-
-        // Find the value
-        _JSONWS();
-        string value;
-        ptr = _SParseJSONValue(ptr, end, value, populateOut);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        if (populateOut) {
-            // Got one more
-            out[name] = value;
-        }
-        _JSONLOG();
-
-        // See if we're done
-        _JSONWS();
-        if (*ptr == '}')
-            return ptr + 1; // Finished this object
-        _JSONTEST(',');
-    }
-}
-
-// --------------------------------------------------------------------------
-const char* _SParseJSONValue(const char* ptr, const char* end, string& value, bool populateValue) {
-    _JSONLOG();
-    // Classify based on the first character
-    _JSONWS();
-    switch (*ptr) {
-    case '"': {
-        // String
-        ptr = _SParseJSONString(ptr, end, value, populateValue);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        break;
-    }
-
-    case '{': {
-        // Object -- just grab the string representation.
-        STable ignore;
-        const char* valueStart = ptr;
-        ptr = _SParseJSONObject(ptr, end, ignore, false);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        if (populateValue) {
-            value.resize(ptr - valueStart);
-            memcpy(&value[0], valueStart, ptr - valueStart);
-        }
-        break;
-    }
-
-    case '[': {
-        // Array -- just grab the string representation.
-        list<string> ignore;
-        const char* valueStart = ptr;
-        ptr = _SParseJSONArray(ptr, end, ignore, false);
-        _JSONASSERTPTR(); // Make sure no parse error.
-        if (populateValue) {
-            value.resize(ptr - valueStart);
-            memcpy(&value[0], valueStart, ptr - valueStart);
-        }
-        break;
-    }
-
-    default: {
-        // Maybe a number?
-        if (isdigit(*ptr) || (*ptr == '-' && ptr + 1 < end && isdigit(*(ptr + 1)))) {
-            // Parse this number
-            const char* numStart = ptr;
-
-            // Maybe a negative value?
-            if (*ptr == '-')
-                ++ptr;
-            while (ptr < end && isdigit(*ptr))
-                ++ptr;
-
-            // Maybe a float value?
-            if (*ptr == '.') {
-                ++ptr;
-                while (ptr < end && isdigit(*ptr))
-                    ++ptr;
-            }
-
-            // Maybe a scientific notation value?
-            if (*ptr == 'e' || *ptr == 'E') {
-                ++ptr;
-                if (*ptr == '-' || *ptr == '+')
-                    ++ptr;
-                while (ptr < end && isdigit(*ptr))
-                    ++ptr;
-            }
-
-            if (populateValue) {
-                value.resize(ptr - numStart);
-                memcpy(&value[0], numStart, ptr - numStart);
-            }
-        } else if (!strncmp(ptr, "true", 4)) {
-            // Found boolean true
-            if (populateValue)
-                value = "true";
-            ptr += 4; // strlen(true)
-        } else if (!strncmp(ptr, "false", 5)) {
-            // Found boolean false
-            if (populateValue)
-                value = "false";
-            ptr += 5; // strlen(false)
-        } else if (!strncmp(ptr, "null", 4)) {
-            // Found null
-            if (populateValue)
-                value = "null";
-            ptr += 4; // strlen(null)
-        }
-        // else unsupported, ignore
-        break;
-    }
-    }
-
-    // Done
-    return ptr;
-}
-
-STable SParseJSONObject(const string& object) {
-    // Assume it's an object
-    STable out;
-    if (object.size() < 2)
-        return out;
-    const char* ptr = object.c_str();
-    const char* end = ptr + object.size();
-    const char* parseEnd = _SParseJSONObject(ptr, end, out, true);
-
-    // Trim trailing whitespace
-    while (parseEnd && parseEnd < end && *parseEnd && isspace(*parseEnd))
-        ++parseEnd;
-
-    // Did we parse it all?  If not, return nothing.
-    if (parseEnd < end) {
-        // Did not parse it all.
-        if (parseEnd) {
-            SWARN("Incomplete parse at:" << parseEnd << "(" << (int)(end - parseEnd) << ", ch:" << (int)(*parseEnd)
-                                         << ")");
-        } else {
-            SWARN("Malformed JSON (" << out.size() << " entries parsed)");
-        }
-        return STable();
-    }
-    return out;
-}
-
-// --------------------------------------------------------------------------
-list<string> SParseJSONArray(const string& array) {
-    // Assume it's an array
-    list<string> out;
-    if (array.size() < 2)
-        return out;
-    const char* ptr = array.c_str();
-    const char* end = ptr + array.size();
-    const char* parseEnd = _SParseJSONArray(ptr, end, out, true);
-    if (parseEnd != end) // Did not parse it all.
-        return list<string>();
-    return out;
-}
-
-// --------------------------------------------------------------------------
-string SGZip(const string& content) {
+string SGZip(string_view content)
+{
     z_stream stream;
 
     stream.zalloc = Z_NULL;
     stream.zfree = Z_NULL;
     stream.opaque = Z_NULL;
 
-    stream.next_in = (unsigned char*)content.c_str();
-    stream.avail_in = (unsigned int)content.size();
+    stream.next_in = (unsigned char*) (content.empty() ? "" : content.data());
+    stream.avail_in = (unsigned int) content.size();
 
     int GZIP_ENCODING = 16;
 
@@ -1702,7 +1627,7 @@ string SGZip(const string& content) {
     }
 
     string result;
-    result.append((char*)outBuffer, stream.total_out);
+    result.append((char*) outBuffer, stream.total_out);
 
     delete[] outBuffer;
 
@@ -1714,7 +1639,8 @@ string SGZip(const string& content) {
     }
 }
 
-string SGUnzip (const string& content) {
+string SGUnzip(string_view content)
+{
     const int CHUNK = 16384;
     int status;
     unsigned have;
@@ -1734,10 +1660,11 @@ string SGUnzip (const string& content) {
         return "";
     }
 
-    strm.avail_in = (decltype(strm.avail_in))content.size();
-    strm.next_in = (unsigned char*)content.c_str();
+    strm.avail_in = (decltype(strm.avail_in)) content.size();
+    strm.next_in = (unsigned char*) (content.empty() ? "" : content.data());
 
-    do {
+    do
+    {
         strm.avail_out = CHUNK;
         strm.next_out = out;
         status = inflate(&strm, Z_NO_FLUSH);
@@ -1750,7 +1677,7 @@ string SGUnzip (const string& content) {
                 return "";
         }
         have = CHUNK - strm.avail_out;
-        data.append((char*)out, have);
+        data.append((char*) out, have);
     } while (strm.avail_out == 0);
 
     status = inflateEnd(&strm);
@@ -1767,131 +1694,194 @@ string SGUnzip (const string& content) {
 /////////////////////////////////////////////////////////////////////////////
 
 // --------------------------------------------------------------------------
-int S_socket(const string& host, bool isTCP, bool isPort, bool isBlocking) {
+bool SIPToAddr(const string& host, sockaddr_in& addr)
+{
+    string domain;
+    uint16_t port = 0;
+    if (!SParseHost(host, domain, port)) {
+        return false;
+    }
+
+    // Is the domain just a raw IP? Then there's nothing to look up.
+    unsigned int ip = inet_addr(domain.c_str());
+    if (!ip || ip == INADDR_NONE) {
+        return false;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = ip;
+    return true;
+}
+
+bool SResolveHost(const string& host, sockaddr_in& addr)
+{
+    if (SIPToAddr(host, addr)) {
+        return true;
+    }
+
+    string domain;
+    uint16_t port = 0;
+    if (!SParseHost(host, domain, port)) {
+        SWARN("Failed to resolve '" << host << "': invalid host.");
+        return false;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+
+    auto start = chrono::steady_clock::now();
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    struct addrinfo* resolved = nullptr;
+    hints.ai_family = AF_INET; // IPv4
+    hints.ai_socktype = SOCK_STREAM;
+
+    int result = getaddrinfo(domain.c_str(), to_string(port).c_str(), &hints, &resolved);
+    auto elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start);
+    SINFO("DNS lookup took " << elapsed.count() << "ms for '" << domain << "'.");
+
+    if (result || !resolved) {
+        freeaddrinfo(resolved);
+        SWARN("Failed to resolve '" << host << "': can't resolve host error no#" << SToStr(result));
+        return false;
+    }
+
+    sockaddr_in* resolvedAddr = (sockaddr_in*) resolved->ai_addr;
+    addr.sin_addr.s_addr = resolvedAddr->sin_addr.s_addr;
+    freeaddrinfo(resolved);
+
+    return true;
+}
+
+// --------------------------------------------------------------------------
+int S_socket(const string& host, bool isTCP, bool isPort, bool isBlocking, int* errorCode)
+{
+    sockaddr_in addr;
+    if (!SResolveHost(host, addr)) {
+        // There's no socket call to report on yet, so this is whatever the lookup left behind.
+        if (errorCode) {
+            *errorCode = S_errno;
+        }
+        return -1;
+    }
+    return S_socket(addr, isTCP, isPort, isBlocking, errorCode);
+}
+
+// --------------------------------------------------------------------------
+int S_socket(const sockaddr_in& addr, bool isTCP, bool isPort, bool isBlocking, int* errorCode)
+{
     // Try to set up the socket
-    int s = 0;
+    int s = -1;
+    int socketError = 0;
     try {
-        // First, just parse the host
-        string domain;
-        uint16_t port = 0;
-        if (!SParseHost(host, domain, port)) {
-            STHROW("invalid host: " + host);
-        }
-
-        // Is the domain just a raw IP?
-        unsigned int ip = inet_addr(domain.c_str());
-        if (!ip || ip == INADDR_NONE) {
-            // Nope -- resolve the domain
-            uint64_t start = STimeNow();
-
-            // Allocate and initialize addrinfo structures.
-            struct addrinfo hints;
-            memset(&hints, 0, sizeof hints);
-            struct addrinfo* resolved = nullptr;
-
-            // Set up the hints.
-            hints.ai_family = AF_INET; // IPv4
-            hints.ai_socktype = SOCK_STREAM;
-
-            // Do the initialization.
-            int result = getaddrinfo(domain.c_str(), to_string(port).c_str(), &hints, &resolved);
-            SINFO("DNS lookup took " << (STimeNow() - start) / 1000 << "ms for '" << domain << "'.");
-
-            // There was a problem.
-            if (result || !resolved) {
-                freeaddrinfo(resolved);
-                STHROW("can't resolve host error no#" + SToStr(result));
-            }
-            // Grab the resolved address.
-            sockaddr_in* addr = (sockaddr_in*)resolved->ai_addr;
-            ip = addr->sin_addr.s_addr;
-            char plainTextIP[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &addr->sin_addr, plainTextIP, INET_ADDRSTRLEN);
-            SINFO("Resolved " << domain << " to ip: " << plainTextIP << ".");
-
-            // Done resolving.
-            freeaddrinfo(resolved);
-        }
-
         // Open a socket
-        if (isTCP)
-            s = (int)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        else
-            s = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (!s || s == -1)
+        if (isTCP) {
+            s = (int) socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        } else {
+            s = (int) socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        }
+        if (s == -1) {
+            socketError = S_errno;
             STHROW("couldn't open");
+        }
+
+        fcntl(s, F_SETFD, fcntl(s, F_GETFD) | FD_CLOEXEC);
 
         // Enable non-blocking, if requested
         if (!isBlocking) {
             // Set non-blocking
             int flags = fcntl(s, F_GETFL);
-            if ((flags < 0) || fcntl(s, F_SETFL, flags | O_NONBLOCK))
+            if (flags < 0) {
+                socketError = S_errno;
                 STHROW("couldn't set non-blocking");
+            }
+            if (fcntl(s, F_SETFL, flags | O_NONBLOCK)) {
+                socketError = S_errno;
+                STHROW("couldn't set non-blocking");
+            }
         }
 
         // If this is a port, bind
         if (isPort) {
             // Enable port reuse (so we don't have TIME_WAIT binding issues) and
             u_long enable = 1;
-            if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&enable, sizeof(enable)))
+            if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*) &enable, sizeof(enable))) {
+                socketError = S_errno;
                 STHROW("couldn't set REUSEADDR");
+            }
 
             // Bind to the configured port
-            sockaddr_in addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(port);
-            addr.sin_addr.s_addr = ip;
-            if (::bind(s, (sockaddr*)&addr, sizeof(addr))) {
+            if (::bind(s, (sockaddr*) &addr, sizeof(addr))) {
+                socketError = S_errno;
                 STHROW("couldn't bind");
             }
 
             // Start listening, if TCP
-            if (isTCP && listen(s, SOMAXCONN))
+            if (isTCP && listen(s, SOMAXCONN)) {
+                socketError = S_errno;
                 STHROW("couldn't listen");
+            }
         } else {
             // If TCP, connect
-            sockaddr_in addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(port);
-            addr.sin_addr.s_addr = ip;
-            if (connect(s, (sockaddr*)&addr, sizeof(addr)) == -1)
+            if (connect(s, (sockaddr*) &addr, sizeof(addr)) == -1) {
                 switch (S_errno) {
-                case S_EWOULDBLOCK:
-                case S_EALREADY:
-                case S_EINPROGRESS:
-                case S_EINTR:
-                case S_EISCONN:
-                    // Not fatal, ignore
-                    break;
+                    case S_EWOULDBLOCK:
+                    case S_EALREADY:
+                    case S_EINPROGRESS:
+                    case S_EINTR:
+                    case S_EISCONN:
+                        // Not fatal, ignore
+                        break;
 
-                default:
-                    STHROW("couldn't connect");
+                    default:
+                        socketError = S_errno;
+                        STHROW("couldn't connect");
                 }
+            }
         }
 
         // Success, ready to go.
         return s;
     } catch (const SException& e) {
+        int error = socketError ? socketError : S_errno;
         // Failed to open
-        SWARN("Failed to open " << (isTCP ? "TCP" : "UDP") << (isPort ? " port" : " socket") << " '" << host
-                                << "': " << e.what() << "(errno=" << S_errno << " '" << strerror(S_errno) << "')");
-        if (s > 0)
-            close(s);
+        SWARN("Failed to open " << (isTCP ? "TCP" : "UDP") << (isPort ? " port" : " socket") << " '" << addr
+              << "': " << e.what() << "(errno=" << error << " '" << strerror(error) << "')");
+        if (errorCode) {
+            *errorCode = error;
+        }
+        if (s != -1) {
+            S_close(&s);
+        }
         return -1;
     }
 }
 
+int S_close(int* sockfd)
+{
+    int status = 0;
+    if (*sockfd != -1) {
+        ::shutdown(*sockfd, SHUT_RDWR);
+        status = ::close(*sockfd);
+        *sockfd = -1;
+    }
+    return status;
+}
+
 // --------------------------------------------------------------------------
-ssize_t S_recvfrom(int s, char* recvBuffer, int recvBufferSize, sockaddr_in& fromAddr) {
+ssize_t S_recvfrom(int s, char* recvBuffer, int recvBufferSize, sockaddr_in& fromAddr)
+{
     SASSERT(s);
     SASSERT(recvBuffer);
     SASSERT(recvBufferSize > 0);
     // Try to receive into the buffer
     socklen_t fromAddrLen = sizeof(fromAddr);
     memset(&fromAddr, 0, sizeof(fromAddr));
-    ssize_t numRecv = recvfrom(s, recvBuffer, recvBufferSize - 1, 0, (sockaddr*)&fromAddr, &fromAddrLen);
+    ssize_t numRecv = recvfrom(s, recvBuffer, recvBufferSize - 1, 0, (sockaddr*) &fromAddr, &fromAddrLen);
     recvBuffer[numRecv] = 0;
 
     // Process the result
@@ -1902,35 +1892,35 @@ ssize_t S_recvfrom(int s, char* recvBuffer, int recvBufferSize, sockaddr_in& fro
     } else if (numRecv < 0) {
         // Some kind of error -- what happened?
         switch (S_errno) {
-        case S_NOTINITIALISED:
-        case S_ENETDOWN:
-        case S_EFAULT:
-        case S_ENETRESET:
-        case S_EISCONN:
-        case S_ENOTSOCK:
-        case S_EOPNOTSUPP:
-        case S_EINVAL:
-        case S_ETIMEDOUT:
-        case S_ECONNRESET:
-            // Interesting, reset the port and hope it clears.
-            // **FIXME: Handle ICMP responses
-            SWARN("recvfrom(" << fromAddr << ") failed with response '" << strerror(S_errno) << "' (#" << S_errno
-                              << "), closing.");
-            return -1; // Request close
+            case S_NOTINITIALISED:
+            case S_ENETDOWN:
+            case S_EFAULT:
+            case S_ENETRESET:
+            case S_EISCONN:
+            case S_ENOTSOCK:
+            case S_EOPNOTSUPP:
+            case S_EINVAL:
+            case S_ETIMEDOUT:
+            case S_ECONNRESET:
+                // Interesting, reset the port and hope it clears.
+                // **FIXME: Handle ICMP responses
+                SWARN("recvfrom(" << fromAddr << ") failed with response '" << strerror(S_errno) << "' (#" << S_errno
+                      << "), closing.");
+                return -1; // Request close
 
-        case S_EINTR:
-        case S_EINPROGRESS:
-        case S_EWOULDBLOCK:
-        case S_ESHUTDOWN:
-            // Not interesting, and not fatal.
-            return 0;
+            case S_EINTR:
+            case S_EINPROGRESS:
+            case S_EWOULDBLOCK:
+            case S_ESHUTDOWN:
+                // Not interesting, and not fatal.
+                return 0;
 
-        case S_EMSGSIZE:
-        default:
-            // Interesting, this shouldn't happen
-            SWARN("recvfrom(" << fromAddr << ") failed with response '" << strerror(S_errno) << "' (#" << S_errno
-                              << "), ignoring.");
-            return 0;
+            case S_EMSGSIZE:
+            default:
+                // Interesting, this shouldn't happen
+                SWARN("recvfrom(" << fromAddr << ") failed with response '" << strerror(S_errno) << "' (#" << S_errno
+                      << "), ignoring.");
+                return 0;
         }
     } else {
         // Received data; good to go
@@ -1939,11 +1929,12 @@ ssize_t S_recvfrom(int s, char* recvBuffer, int recvBufferSize, sockaddr_in& fro
 }
 
 // --------------------------------------------------------------------------
-int S_accept(int port, sockaddr_in& fromAddr, bool isBlocking) {
+int S_accept(int port, sockaddr_in& fromAddr, bool isBlocking)
+{
     // Try to receive into the buffer
     socklen_t fromAddrLen = sizeof(fromAddr);
     memset(&fromAddr, 0, sizeof(fromAddr));
-    int s = (int)accept(port, (sockaddr*)&fromAddr, &fromAddrLen);
+    int s = (int) accept(port, (sockaddr*) &fromAddr, &fromAddrLen);
 
     // Process the result
     if (s != -1) {
@@ -1951,8 +1942,9 @@ int S_accept(int port, sockaddr_in& fromAddr, bool isBlocking) {
         if (!isBlocking) {
             // Set non-blocking
             int flags = fcntl(s, F_GETFL);
-            if ((flags < 0) || fcntl(s, F_SETFL, flags | O_NONBLOCK))
+            if ((flags < 0) || fcntl(s, F_SETFL, flags | O_NONBLOCK)) {
                 STHROW("couldn't set non-blocking");
+            }
         }
 
         // Accepted a valid socket; return
@@ -1960,36 +1952,37 @@ int S_accept(int port, sockaddr_in& fromAddr, bool isBlocking) {
     } else {
         // Some kind of error -- what happened?
         switch (S_errno) {
-        case S_NOTINITIALISED:
-        case S_EFAULT:
-        case S_EINVAL:
-        case S_EMFILE:
-        case S_ENETDOWN:
-        case S_ENOBUFS:
-        case S_ENOTSOCK:
-        case S_EOPNOTSUPP:
-            // Interesting; reset the port and hope it clears.
-            SWARN("accept() failed with response '" << strerror(S_errno) << "' (#" << S_errno << ") from '" << fromAddr
-                                                    << "', closing.");
-            return -1; // Request close of the socket
+            case S_NOTINITIALISED:
+            case S_EFAULT:
+            case S_EINVAL:
+            case S_EMFILE:
+            case S_ENETDOWN:
+            case S_ENOBUFS:
+            case S_ENOTSOCK:
+            case S_EOPNOTSUPP:
+                // Interesting; reset the port and hope it clears.
+                SWARN("accept() failed with response '" << strerror(S_errno) << "' (#" << S_errno << ") from '" << fromAddr
+                      << "', closing.");
+                return -1; // Request close of the socket
 
-        case S_ECONNRESET:
-        default:
-            // Interesting, but non-fatal
-            SWARN("accept() failed with response '" << strerror(S_errno) << "' (#" << S_errno << ") from '" << fromAddr
-                                                    << "', ignoring.");
-            return 0; // Nothing more to accept this loop
+            case S_ECONNRESET:
+            default:
+                // Interesting, but non-fatal
+                SWARN("accept() failed with response '" << strerror(S_errno) << "' (#" << S_errno << ") from '" << fromAddr
+                      << "', ignoring.");
+                return 0; // Nothing more to accept this loop
 
-        case S_EINTR:
-        case S_EINPROGRESS:
-        case S_EWOULDBLOCK:
-            // Not interesting, and not fatal.
-            return 0; // Nothing more to accept this loop
+            case S_EINTR:
+            case S_EINPROGRESS:
+            case S_EWOULDBLOCK:
+                // Not interesting, and not fatal.
+                return 0; // Nothing more to accept this loop
         }
     }
 }
 
-bool SCheckNetworkErrorType(const string& logPrefix, const string& peer, int errornumber) {
+bool SCheckNetworkErrorType(const string& logPrefix, const string& peer, int errornumber)
+{
     switch (errornumber) {
         // These are only interesting enough for an info line.
         case S_ECONNABORTED:
@@ -2018,7 +2011,8 @@ bool SCheckNetworkErrorType(const string& logPrefix, const string& peer, int err
 // --------------------------------------------------------------------------
 // Receives data from a socket and appends to a string.  Returns 'true' if
 // the socket is still alive when done.
-bool S_recvappend(int s, SFastBuffer& recvBuffer) {
+bool S_recvappend(int s, SFastBuffer& recvBuffer)
+{
     SASSERT(s);
     // Figure out if this socket is blocking or non-blocking
     int flags = fcntl(s, F_GETFL);
@@ -2038,7 +2032,7 @@ bool S_recvappend(int s, SFastBuffer& recvBuffer) {
     ssize_t numRecv = 0;
     sockaddr_in fromAddr;
     socklen_t fromAddrLen = sizeof(fromAddr);
-    while ((numRecv = recvfrom(s, buffer, sizeof(buffer), 0, (sockaddr*)&fromAddr, &fromAddrLen)) > 0) {
+    while ((numRecv = recvfrom(s, buffer, sizeof(buffer), 0, (sockaddr*) &fromAddr, &fromAddrLen)) > 0) {
         // Got some more data
         recvBuffer.append(buffer, numRecv);
 
@@ -2048,6 +2042,9 @@ bool S_recvappend(int s, SFastBuffer& recvBuffer) {
         }
     }
 
+    // Save errno from the recvfrom() that ended the loop, before the string building below can overwrite it.
+    const int recvErrno = errno;
+
     // See how we finished
     if (numRecv == 0) {
         return false; // Graceful shutdown; socket closed
@@ -2055,11 +2052,12 @@ bool S_recvappend(int s, SFastBuffer& recvBuffer) {
     // Some kind of error -- what happened?
     stringstream addrStr;
     addrStr << fromAddr;
-    return SCheckNetworkErrorType("recv", addrStr.str(), S_errno);
+    return SCheckNetworkErrorType("recv", addrStr.str(), recvErrno);
 }
 
 // --------------------------------------------------------------------------
-bool S_sendconsume(int s, SFastBuffer& sendBuffer) {
+bool S_sendconsume(int s, SFastBuffer& sendBuffer)
+{
     SASSERT(s);
     // If empty, nothing to do
     if (sendBuffer.empty()) {
@@ -2076,9 +2074,15 @@ bool S_sendconsume(int s, SFastBuffer& sendBuffer) {
 
     // Send as much as we can
     ssize_t numSent = send(s, sendBuffer.c_str(), sendBuffer.size(), MSG_NOSIGNAL);
+
+    // Save errno before anything else runs. Both strerror() and getpeername() can overwrite it, and the order in
+    // which function arguments are evaluated is unspecified, so reading errno inline at a call site can yield the
+    // errno of a sibling argument instead of the one from send().
+    const int sendErrno = errno;
+
     string errorMessage;
     if (numSent == -1) {
-        errorMessage = " Error: "s + strerror(errno);
+        errorMessage = " Error: "s + strerror(sendErrno);
     }
 
     if (numSent > 0) {
@@ -2092,16 +2096,17 @@ bool S_sendconsume(int s, SFastBuffer& sendBuffer) {
 
     // If we failed to send with over 1GB in the buffer, return false, even if the error would normally be non-fatal.
     if (sendBuffer.size() > 1024 * 1024 * 1024) {
-        SWARN("send() failed with response '" << strerror(errno) << "' (#" << errno << "), and buffer size: "
+        SWARN("send() failed with response '" << strerror(sendErrno) << "' (#" << sendErrno << "), and buffer size: "
               << sendBuffer.size() << ", closing.");
         return false;
     }
 
     // Error, what kind?
-    return SCheckNetworkErrorType("send", SGetPeerName(s), S_errno);
+    return SCheckNetworkErrorType("send", SGetPeerName(s), sendErrno);
 }
 
-void SFDset(fd_map& fdm, int socket, short evts) {
+void SFDset(fd_map& fdm, int socket, short evts)
+{
     fd_map::iterator existing = fdm.find(socket);
     if (existing != fdm.end()) {
         existing->second.events = evts | existing->second.events;
@@ -2110,7 +2115,8 @@ void SFDset(fd_map& fdm, int socket, short evts) {
     }
 }
 
-bool SFDAnySet(fd_map& fdm, int socket, short evts) {
+bool SFDAnySet(fd_map& fdm, int socket, short evts)
+{
     if (evts == 0) {
         return false;
     }
@@ -2122,7 +2128,8 @@ bool SFDAnySet(fd_map& fdm, int socket, short evts) {
 }
 
 // --------------------------------------------------------------------------
-int S_poll(fd_map& fdm, uint64_t timeout) {
+int S_poll(fd_map& fdm, uint64_t timeout)
+{
     // Why doesn't this function lock around our fd_map, you might ask? Because in the existing bedrock architecture,
     // each worker thread allocates its own fd_map, and thus different threads wont compete for the same resource
     // here. The only place they share resources is around a bedrock MessageQueue, which does its own locking. If we
@@ -2137,7 +2144,7 @@ int S_poll(fd_map& fdm, uint64_t timeout) {
 
     // Timeout is specified in microseconds, but poll uses milliseconds, so we divide by 1000.
     int timeoutVal = int(timeout / 1000);
-    int returnValue = poll(&pollvec[0], (nfds_t)fdm.size(), timeoutVal);
+    int returnValue = poll(&pollvec[0], (nfds_t) fdm.size(), timeoutVal);
 
     // And write our returned events back to our original structure.
     for (pollfd pfd : pollvec) {
@@ -2154,7 +2161,8 @@ int S_poll(fd_map& fdm, uint64_t timeout) {
 // Network helpers
 /////////////////////////////////////////////////////////////////////////////
 // --------------------------------------------------------------------------
-string SGetHostName() {
+string SGetHostName()
+{
     // Simple enough
     char hostname[1024];
     gethostname(hostname, sizeof(hostname));
@@ -2162,55 +2170,84 @@ string SGetHostName() {
 }
 
 // --------------------------------------------------------------------------
-string SGetPeerName(int s) {
+string SGetPeerName(int s)
+{
+    // Callers commonly use this to describe a socket while reporting an error from a different syscall, so this
+    // must leave errno exactly as it found it.
+    const int callerErrno = errno;
+
     // Just call the function that does this
     sockaddr_in addr{};
     socklen_t socklen = sizeof(addr);
-    int result = getpeername(s, (sockaddr*)&addr, &socklen);
+    int result = getpeername(s, (sockaddr*) &addr, &socklen);
+    const int peerNameErrno = errno;
+    errno = callerErrno;
+
     if (result == 0) {
         return SToStr(addr);
     } else {
-        return "(errno#" + SToStr(S_errno) + ")";
+        return "(errno#" + SToStr(peerNameErrno) + ")";
     }
 }
 
 // --------------------------------------------------------------------------
-string SAESEncrypt(const string& buffer, const string& ivStr, const string& key) {
+// Runs AES-256-CBC over input, which must be a whole number of blocks, and leaves iv set to the last ciphertext block.
+static string SAESCryptCBC(const string& input, unsigned char* iv, const string& key, bool isEncrypt)
+{
     SASSERT(key.size() == SAES_KEY_SIZE);
+
+    // EVP_CipherUpdate takes the input length as an int.
+    if (input.size() > static_cast<size_t>(INT_MAX)) {
+        STHROW("Buffer too large to AES encrypt or decrypt");
+    }
+    const unique_ptr<EVP_CIPHER_CTX, void (*)(EVP_CIPHER_CTX*)> context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    string output(input.size(), '\0');
+    int updateSize = 0;
+    int finalSize = 0;
+    if (!context ||
+        EVP_CipherInit_ex(context.get(), EVP_aes_256_cbc(), nullptr, reinterpret_cast<const unsigned char*>(key.data()), iv, isEncrypt) != 1 ||
+        EVP_CIPHER_CTX_set_padding(context.get(), 0) != 1 ||
+        EVP_CipherUpdate(context.get(), reinterpret_cast<unsigned char*>(output.data()), &updateSize, reinterpret_cast<const unsigned char*>(input.data()), static_cast<int>(input.size())) != 1 ||
+        EVP_CipherFinal_ex(context.get(), reinterpret_cast<unsigned char*>(output.data()) + updateSize, &finalSize) != 1 ||
+        static_cast<size_t>(updateSize + finalSize) != input.size()) {
+        ERR_clear_error();
+        STHROW("AES-CBC failed");
+    }
+    if (!input.empty()) {
+        memcpy(iv, (isEncrypt ? output : input).data() + input.size() - SAES_BLOCK_SIZE, SAES_BLOCK_SIZE);
+    }
+    return output;
+}
+
+string SAESEncrypt(const string& buffer, const string& ivStr, const string& key)
+{
     // Pad the buffer to land on SAES_BLOCK_SIZE boundary (required).
     string paddedBuffer = buffer;
     if (buffer.size() % SAES_BLOCK_SIZE != 0) {
-        paddedBuffer.append(SAES_BLOCK_SIZE - ((int)buffer.size() % SAES_BLOCK_SIZE), (char)0);
+        paddedBuffer.append(SAES_BLOCK_SIZE - ((int) buffer.size() % SAES_BLOCK_SIZE), (char) 0);
     }
 
-    // Encrypt
     unsigned char iv[SAES_BLOCK_SIZE];
     memcpy(iv, ivStr.c_str(), SAES_BLOCK_SIZE);
-    mbedtls_aes_context ctx;
-    mbedtls_aes_setkey_enc(&ctx, (unsigned char*)key.c_str(), 8 * SAES_KEY_SIZE);
-    string encryptedBuffer;
-    encryptedBuffer.resize(paddedBuffer.size());
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_ENCRYPT, (int)paddedBuffer.size(), iv, (unsigned char*)paddedBuffer.c_str(),
-                          (unsigned char*)encryptedBuffer.c_str());
-
-    return encryptedBuffer;
+    return SAESCryptCBC(paddedBuffer, iv, key, true);
 }
 
-
 // --------------------------------------------------------------------------
-string SAESDecrypt(const string& buffer, unsigned char* iv, const string& key) {
+string SAESDecrypt(const string& buffer, unsigned char* iv, const string& key)
+{
     string decryptedBuffer = SAESDecryptNoStrip(buffer, buffer.size(), iv, key);
 
     // Trim off the padding.
-    int size = (int)decryptedBuffer.find('\0');
-    if (size != (int)string::npos) {
+    int size = (int) decryptedBuffer.find('\0');
+    if (size != (int) string::npos) {
         decryptedBuffer.resize(size);
     }
 
     return decryptedBuffer;
 }
 
-string SAESDecrypt(const string& buffer, const string& ivStr, const string& key) {
+string SAESDecrypt(const string& buffer, const string& ivStr, const string& key)
+{
     SASSERT(ivStr.size() == SAES_IV_SIZE);
     unsigned char iv[SAES_IV_SIZE];
     memcpy(iv, ivStr.c_str(), SAES_IV_SIZE);
@@ -2219,26 +2256,21 @@ string SAESDecrypt(const string& buffer, const string& ivStr, const string& key)
 
 // These decrypt functions are used to return a value that still includes possible
 // padding, so it is up the caller to manage stripping the potential NULL chars off the end.
-string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, unsigned char* iv, const string& key) {
+string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, unsigned char* iv, const string& key)
+{
     SASSERT(key.size() == SAES_KEY_SIZE);
     // If the message is invalid.
     if (buffer.size() % SAES_BLOCK_SIZE != 0) {
         return "";
     }
 
-    // Decrypt
-    mbedtls_aes_context ctx;
-    string decryptedBuffer;
+    string decryptedBuffer = SAESCryptCBC(buffer, iv, key, false);
     decryptedBuffer.resize(bufferSize);
-    mbedtls_aes_setkey_dec(&ctx, (unsigned char*)key.c_str(), 8 * SAES_KEY_SIZE);
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, (int)buffer.size(), iv, (unsigned char*)buffer.c_str(),
-                          (unsigned char*)decryptedBuffer.c_str());
     return decryptedBuffer;
-
-
 }
 
-string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, const string& ivStr, const string& key) {
+string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, const string& ivStr, const string& key)
+{
     SASSERT(ivStr.size() == SAES_IV_SIZE);
     unsigned char iv[SAES_IV_SIZE];
     memcpy(iv, ivStr.c_str(), SAES_IV_SIZE);
@@ -2250,7 +2282,8 @@ string SAESDecryptNoStrip(const string& buffer, const size_t& bufferSize, const 
 /////////////////////////////////////////////////////////////////////////////
 
 // --------------------------------------------------------------------------
-bool SFileExists(const string& path) {
+bool SFileExists(const string& path)
+{
     // Return true if it exists and is a file
     struct stat out;
     if (stat(path.c_str(), &out) != 0) {
@@ -2260,15 +2293,16 @@ bool SFileExists(const string& path) {
 }
 
 // --------------------------------------------------------------------------
-bool SFileLoad(const string& path, string& buffer) {
+bool SFileLoad(const string& path, string& buffer)
+{
     // Initialize the output
     buffer.clear();
 
     // Try to open the file
     FILE* fp = fopen(path.c_str(), "rb");
-    if (!fp)
+    if (!fp) {
         return false; // Couldn't open
-
+    }
     // Read as much as we can
     char readBuffer[32 * 1024];
     size_t numRead = 0;
@@ -2285,32 +2319,35 @@ bool SFileLoad(const string& path, string& buffer) {
 }
 
 // --------------------------------------------------------------------------
-string SFileLoad(const string& path) {
+string SFileLoad(const string& path)
+{
     string buffer;
     SFileLoad(path, buffer);
     return buffer;
 }
 
 // --------------------------------------------------------------------------
-bool SFileSave(const string& path, const string& buffer) {
+bool SFileSave(const string& path, const string& buffer)
+{
     // Try to open the file
     FILE* fp = fopen(path.c_str(), "wb");
-    if (!fp)
+    if (!fp) {
         return false; // Couldn't open
-
+    }
     // Write to disk
     size_t numWritten = fwrite(buffer.c_str(), 1, buffer.size(), fp);
     fclose(fp);
-    if (numWritten == buffer.size())
+    if (numWritten == buffer.size()) {
         return true; // Success
-
+    }
     // Couldn't write entirely, delete and fail
     unlink(path.c_str());
     return false; // Failed
 }
 
 // --------------------------------------------------------------------------
-bool SFileCopy(const string& fromPath, const string& toPath) {
+bool SFileCopy(const string& fromPath, const string& toPath)
+{
     // Figure out the size of the file we're copying.
     size_t fromSize = SFileSize(fromPath);
     if (!fromSize) {
@@ -2384,7 +2421,8 @@ bool SFileCopy(const string& fromPath, const string& toPath) {
 }
 
 // --------------------------------------------------------------------------
-bool SFileDelete(const string& path) {
+bool SFileDelete(const string& path)
+{
     if (!SFileExists(path)) {
         return false;
     }
@@ -2398,7 +2436,8 @@ bool SFileDelete(const string& path) {
 }
 
 // --------------------------------------------------------------------------
-uint64_t SFileSize(const string& path) {
+uint64_t SFileSize(const string& path)
+{
     struct stat out;
     if (stat(path.c_str(), &out)) {
         // Can't read
@@ -2411,63 +2450,126 @@ uint64_t SFileSize(const string& path) {
 // Cryptography stuff
 /////////////////////////////////////////////////////////////////////////////
 
-string SHashSHA1(const string& buffer) {
-    string result;
-    result.resize(20);
-    mbedtls_sha1((unsigned char*)buffer.c_str(), buffer.size(), (unsigned char*)&result[0]);
+string SHashSHA1(string_view buffer)
+{
+    string result(SHA_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha1(), nullptr) != 1) {
+        STHROW("SHA-1 hashing failed");
+    }
     return result;
 }
 
-string SHashSHA256(const string& buffer) {
-    string result;
-    result.resize(32);
-    mbedtls_sha256((unsigned char*)buffer.c_str(), buffer.size(), (unsigned char*)&result[0], 0);
+string SHashSHA256(string_view buffer)
+{
+    string result(SHA256_DIGEST_LENGTH, '\0');
+    if (EVP_Digest(buffer.data(), buffer.size(), reinterpret_cast<unsigned char*>(result.data()), nullptr, EVP_sha256(), nullptr) != 1) {
+        STHROW("SHA-256 hashing failed");
+    }
     return result;
 }
 
 // --------------------------------------------------------------------------
 
-string SEncodeBase64(const unsigned char* buffer, size_t size) {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_encode(0, 0, &olen, buffer, size);
-
-    // Next, do the encode
-    string out;
-    out.resize(olen - 1); // -1 because trailing 0 is implied
-    mbedtls_base64_encode((unsigned char*)&out[0], olen, &olen, buffer, size);
+string SEncodeBase64(const unsigned char* buffer, size_t size)
+{
+    // EVP_EncodeBlock takes and returns an int.
+    if (size > static_cast<size_t>(INT_MAX) / 4 * 3) {
+        STHROW("Buffer too large to base64 encode");
+    }
+    string out((size + 2) / 3 * 4, '\0');
+    const int encodedSize = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), buffer, static_cast<int>(size));
+    out.resize(encodedSize);
     return out;
 }
 
-string SEncodeBase64(const string& bufferString) {
-    return SEncodeBase64((unsigned char*)bufferString.c_str(), bufferString.size());
+string SEncodeBase64(string_view bufferString)
+{
+    return SEncodeBase64(reinterpret_cast<const unsigned char*>(bufferString.data()), bufferString.size());
 }
 
 // --------------------------------------------------------------------------
-string SDecodeBase64(const unsigned char* buffer, size_t size) {
-    // First, get the required buffer size
-    size_t olen = 0;
-    mbedtls_base64_decode(0, 0, &olen, buffer, size);
+// Decodes base64 with OpenSSL, appending to output when it isn't null. Returns the decoded size, or -1 if the input is invalid.
+// The input goes through in chunks, so validating without an output needs no buffer the size of the input.
+static ssize_t SDecodeBase64Chunked(string_view buffer, string* output)
+{
+    // OpenSSL treats '-' as the end of the data, as in PEM, and would silently drop everything after it.
+    if (buffer.find('-') != string_view::npos) {
+        return -1;
+    }
 
-    // Next, do the decode
+    const unique_ptr<EVP_ENCODE_CTX, void (*)(EVP_ENCODE_CTX*)> context(EVP_ENCODE_CTX_new(), EVP_ENCODE_CTX_free);
+    if (!context) {
+        STHROW("EVP_ENCODE_CTX_new failed");
+    }
+    EVP_DecodeInit(context.get());
+
+    // Each chunk decodes to at most 3/4 of its size, plus up to one line the decoder held back from the previous chunk.
+    constexpr size_t CHUNK_SIZE = 4096;
+    unsigned char decodedChunk[CHUNK_SIZE];
+    ssize_t decodedSize = 0;
+    bool isEndReached = false;
+    for (size_t offset = 0; offset < buffer.size(); offset += CHUNK_SIZE) {
+        const string_view chunk = buffer.substr(offset, CHUNK_SIZE);
+
+        // After the padding, only trailing whitespace may follow.
+        if (isEndReached) {
+            if (chunk.find_first_not_of(" \t\r\n") != string_view::npos) {
+                return -1;
+            }
+            continue;
+        }
+        int chunkSize = 0;
+        const int result = EVP_DecodeUpdate(context.get(), decodedChunk, &chunkSize, reinterpret_cast<const unsigned char*>(chunk.data()), static_cast<int>(chunk.size()));
+        if (result < 0) {
+            ERR_clear_error();
+            return -1;
+        }
+        isEndReached = result == 0;
+        decodedSize += chunkSize;
+        if (output) {
+            output->append(reinterpret_cast<const char*>(decodedChunk), chunkSize);
+        }
+    }
+    int finalSize = 0;
+    if (EVP_DecodeFinal(context.get(), decodedChunk, &finalSize) != 1) {
+        ERR_clear_error();
+        return -1;
+    }
+    if (output) {
+        output->append(reinterpret_cast<const char*>(decodedChunk), finalSize);
+    }
+    return decodedSize + finalSize;
+}
+
+bool SVerifyBase64(string_view buffer)
+{
+    return SDecodeBase64Chunked(buffer, nullptr) > 0;
+}
+
+string SDecodeBase64(const unsigned char* buffer, size_t size)
+{
+    return SDecodeBase64(string_view(reinterpret_cast<const char*>(buffer), size));
+}
+
+string SDecodeBase64(string_view bufferString)
+{
     string out;
-    out.resize(olen);
-    mbedtls_base64_decode((unsigned char*)&out[0], olen, &olen, buffer, size);
+    out.reserve(bufferString.size() / 4 * 3);
+    if (SDecodeBase64Chunked(bufferString, &out) < 0) {
+        return "";
+    }
     return out;
 }
 
-string SDecodeBase64(const string& bufferString) {
-    return SDecodeBase64((unsigned char*)bufferString.c_str(), bufferString.size());
-}
-
 // --------------------------------------------------------------------------
-string SHMACSHA1(const string& key, const string& buffer) {
+string SHMACSHA1(string_view key, string_view buffer)
+{
     // See: http://en.wikipedia.org/wiki/HMAC
 
     // First, build the secret pads
     int BLOCK_SIZE = 64;
     string ipadSecret(BLOCK_SIZE, 0x36), opadSecret(BLOCK_SIZE, 0x5c);
-    for (int c = 0; c < (int)key.size(); ++c) {
+    for (int c = 0; c < (int) key.size(); ++c) {
         // XOR front of opadSecret/ipadSecret with secret access key
         ipadSecret[c] ^= key[c];
         opadSecret[c] ^= key[c];
@@ -2480,13 +2582,14 @@ string SHMACSHA1(const string& key, const string& buffer) {
 }
 
 // --------------------------------------------------------------------------
-string SHMACSHA256(const string& key, const string& buffer) {
+string SHMACSHA256(string_view key, string_view buffer)
+{
     // See: http://en.wikipedia.org/wiki/HMAC
 
     // First, build the secret pads
     int BLOCK_SIZE = 64;
     string ipadSecret(BLOCK_SIZE, 0x36), opadSecret(BLOCK_SIZE, 0x5c);
-    for (int c = 0; c < (int)key.size(); ++c) {
+    for (int c = 0; c < (int) key.size(); ++c) {
         // XOR front of opadSecret/ipadSecret with secret access key
         ipadSecret[c] ^= key[c];
         opadSecret[c] ^= key[c];
@@ -2503,7 +2606,8 @@ string SHMACSHA256(const string& key, const string& buffer) {
 /////////////////////////////////////////////////////////////////////////////
 
 // --------------------------------------------------------------------------
-string SQList(const string& val, bool integersOnly) {
+string SQList(string_view val, bool integersOnly)
+{
     // Parse and verify
     list<string> dirtyList;
     SParseList(val, dirtyList);
@@ -2512,10 +2616,12 @@ string SQList(const string& val, bool integersOnly) {
         // Make sure it's clean
         if (integersOnly) {
             const string& clean = SToStr(SToInt64(dirty));
-            if (!clean.empty() && (clean == dirty))
+            if (!clean.empty() && (clean == dirty)) {
                 cleanList.push_back(clean);
-        } else
+            }
+        } else {
             cleanList.push_back(SQ(dirty));
+        }
     }
     return SComposeList(cleanList);
 }
@@ -2523,7 +2629,8 @@ string SQList(const string& val, bool integersOnly) {
 // --------------------------------------------------------------------------
 // Begins logging all queries to a logging database
 FILE* _g_sQueryLogFP = nullptr;
-extern void SQueryLogOpen(const string& logFilename) {
+extern void SQueryLogOpen(const string& logFilename)
+{
     // Make sure it's not already open
     if (_g_sQueryLogFP) {
         // Already open
@@ -2544,7 +2651,8 @@ extern void SQueryLogOpen(const string& logFilename) {
 }
 
 // --------------------------------------------------------------------------
-void SQueryLogClose() {
+void SQueryLogClose()
+{
     // Is it even open?
     if (!_g_sQueryLogFP) {
         // Not open
@@ -2562,9 +2670,63 @@ void SQueryLogClose() {
     }
 }
 
+struct QueryBusyWait;
+static thread_local QueryBusyWait* currentQueryBusyWait = nullptr;
+
+struct QueryBusyWait
+{
+    sqlite3* db;
+    uint64_t elapsedUS = 0;
+    size_t retries = 0;
+    bool isExhausted = false;
+    QueryBusyWait* previous;
+
+    explicit QueryBusyWait(sqlite3* connection) : db(connection), previous(currentQueryBusyWait)
+    {
+        currentQueryBusyWait = this;
+    }
+
+    ~QueryBusyWait()
+    {
+        currentQueryBusyWait = previous;
+    }
+
+    void logRecovery(int error) const
+    {
+        if (error == SQLITE_OK && retries && !isExhausted) {
+            SINFO("SQLite busy contention cleared after " << elapsedUS << "us of waiting across " << retries << " retries.");
+        }
+    }
+};
+
+int SQueryBusyHandler(void* context, int count)
+{
+    // SQLite's native busy timeout starts with these delays; cap the final sleep at the remaining 50ms budget.
+    static constexpr int delaysMS[] = {1, 2, 5, 10, 15, 17};
+    QueryBusyWait* wait = currentQueryBusyWait;
+    if (wait && wait->db != static_cast<sqlite3*>(context)) {
+        wait = nullptr;
+    }
+    if (count >= static_cast<int>(size(delaysMS))) {
+        if (wait) {
+            wait->isExhausted = true;
+        }
+        return 0;
+    }
+
+    const auto start = chrono::steady_clock::now();
+    this_thread::sleep_for(chrono::milliseconds(delaysMS[count]));
+    if (wait) {
+        wait->elapsedUS += chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - start).count();
+        wait->retries++;
+    }
+    return 1;
+}
+
 // --------------------------------------------------------------------------
 // Executes a SQLite query
-int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int64_t warnThreshold, bool skipInfoWarn) {
+int SQuery(sqlite3* db, const string& sql, SQResult& result, int64_t warnThreshold, bool skipInfoWarn, sqlite3_qrf_spec* spec, const map<string, SQliteParameter>& params, string* expandedSql, bool readOnly)
+{
 #define MAX_TRIES 3
     // Execute the query and get the results
     uint64_t startTime = STimeNow();
@@ -2577,14 +2739,30 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
     size_t stepTimeUS = 0;
     size_t longestStepTimeUS = 0;
 
-    for (int tries = 0; tries < MAX_TRIES; tries++) {
-        result.clear();
-        SDEBUG(sql.substr(0, 20000));
+    // When bound parameters are supplied, accumulate the SQL with placeholders substituted by
+    // their actual values so the slow/failed query logs below show real data instead of
+    // ":name" placeholders. Stays empty when no params were supplied, in which case the logs
+    // fall back to the raw template (no values to inline).
+    string boundExpandedSql;
 
-        const char *statementRemainder = sql.c_str();
-        do {
+    SDEBUG(sql.substr(0, MAX_LOG_QUERY_SIZE));
+
+    // Retry the whole query (prepare + bind + step) on SQLITE_BUSY. Prepare and step both can return
+    // BUSY (e.g. when a writer holds the write lock on sqlite_master), so we wrap the entire statement
+    // walk rather than just the step loop. Each try re-prepares and re-binds; the bind state is on a
+    // brand-new prepared statement so there's nothing to preserve across the retry.
+    for (int tries = 0; tries < MAX_TRIES; tries++) {
+        QueryBusyWait busyWait(db);
+        result.clear();
+        if (expandedSql) {
+            expandedSql->clear();
+        }
+        boundExpandedSql.clear();
+        error = SQLITE_OK;
+        const char* statementRemainder = sql.c_str();
+        while (*statementRemainder != 0 && error == SQLITE_OK) {
             numLoops++;
-            sqlite3_stmt *preparedStatement = nullptr;
+            sqlite3_stmt* preparedStatement = nullptr;
             size_t beforePrepare = 0;
             if (isSyncThread) {
                 beforePrepare = STimeNow();
@@ -2605,7 +2783,7 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
             // Calling strlen() or any function that iterates across the whole string here is a giant performance problem, and all the operations chosen here have
             // been picked specifically to avoid that.
             size_t maxLength = sql.size() - (statementRemainder - sql.c_str()) + 1;
-            error = sqlite3_prepare_v2(db, statementRemainder, (int)maxLength, &preparedStatement, &statementRemainder);
+            error = sqlite3_prepare_v2(db, statementRemainder, (int) maxLength, &preparedStatement, &statementRemainder);
             if (isSyncThread) {
                 prepareTimeUS += STimeNow() - beforePrepare;
             }
@@ -2618,10 +2796,86 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
             } else if (!preparedStatement) {
                 // If we get a null statement (from parsing a blank string) we can skip, this isn't an error.
                 error = SQLITE_OK;
+                continue;
+            }
+
+            // Checked before binding or stepping so a write smuggled into a read (e.g. via SQL injection) never runs.
+            if (readOnly && !sqlite3_stmt_readonly(preparedStatement)) {
+                SWARN("[security] Refusing to run a statement that writes from a read-only query");
+                sqlite3_finalize(preparedStatement);
+                error = SQLITE_READONLY;
                 break;
             }
+
+            // Bind parameters once per prepared statement. The bind state survives sqlite3_reset, so we never
+            // need to rebind on a SQLITE_BUSY retry. Map keys must include the prefix character (`:`, `@`, or
+            // `$`) used by the named placeholder in the SQL. Params not referenced by this statement are
+            // silently skipped, so callers can pass a superset across multi-statement SQL. Placeholders that
+            // appear in the SQL but aren't supplied bind to NULL — sqlite3 will surface that as an error if
+            // the query can't tolerate it (e.g. NOT NULL constraint).
+            if (!params.empty()) {
+                for (const auto& [name, p] : params) {
+                    int paramIndex = sqlite3_bind_parameter_index(preparedStatement, name.c_str());
+                    if (paramIndex == 0) {
+                        continue;
+                    }
+                    int bindResult = SQLITE_OK;
+                    switch (p.type) {
+                        case SQliteParameter::Type::Null:
+                            bindResult = sqlite3_bind_null(preparedStatement, paramIndex);
+                            break;
+
+                        case SQliteParameter::Type::Int64:
+                            bindResult = sqlite3_bind_int64(preparedStatement, paramIndex, p.intValue);
+                            break;
+
+                        case SQliteParameter::Type::Double:
+                            bindResult = sqlite3_bind_double(preparedStatement, paramIndex, p.doubleValue);
+                            break;
+
+                        case SQliteParameter::Type::Text:
+                            // SQLITE_STATIC: the bytes are owned by `params` and stable until SQuery returns.
+                            bindResult = sqlite3_bind_text(preparedStatement, paramIndex, p.stringValue.data(),
+                                                           (int) p.stringValue.size(), SQLITE_STATIC);
+                            break;
+
+                        case SQliteParameter::Type::Blob:
+                            bindResult = sqlite3_bind_blob(preparedStatement, paramIndex, p.stringValue.data(),
+                                                           (int) p.stringValue.size(), SQLITE_STATIC);
+                            break;
+                    }
+                    if (bindResult != SQLITE_OK) {
+                        SWARN("Failed to bind parameter '" << name << "' (error " << bindResult << "): " << sqlite3_errmsg(db));
+                        error = bindResult;
+                        break;
+                    }
+                }
+                if (error != SQLITE_OK) {
+                    sqlite3_finalize(preparedStatement);
+                    break;
+                }
+            }
+
+            // This block will handle running formatted queries. If it executes, nothing else is currently checked, we're just done.
+            if (spec) {
+                char* errorMsg = nullptr;
+                error = sqlite3_format_query_result(preparedStatement, spec, &errorMsg);
+                if (error) {
+                    SWARN("Error running formatted query: " << errorMsg);
+                    sqlite3_free(errorMsg);
+                }
+                sqlite3_finalize(preparedStatement);
+                busyWait.logRecovery(error);
+                return error;
+            }
+
             int numColumns = sqlite3_column_count(preparedStatement);
-            result.headers.resize(numColumns);
+            vector<string> headers(numColumns);
+
+            for (int i = 0; i < numColumns; i++) {
+                headers[i] = sqlite3_column_name(preparedStatement, i);
+            }
+            result.setHeaders(move(headers));
 
             while (true) {
                 size_t beforeStep = 0;
@@ -2638,27 +2892,31 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
                     stepTimeUS += stepTime;
                 }
 
-                for (int i = 0; i < numColumns; i++) {
-                    result.headers[i] = sqlite3_column_name(preparedStatement, i);
-                }
-
                 if (error == SQLITE_ROW) {
                     SQResultRow row(result, numColumns);
                     for (int i = 0; i < numColumns; i++) {
                         int colType = sqlite3_column_type(preparedStatement, i);
                         switch (colType) {
                             case SQLITE_INTEGER:
-                                row.get(i) = (int64_t)sqlite3_column_int64(preparedStatement, i);
+                                row.get(i) = (int64_t) sqlite3_column_int64(preparedStatement, i);
                                 break;
+
                             case SQLITE_FLOAT:
                                 row.get(i) = sqlite3_column_double(preparedStatement, i);
                                 break;
+
                             case SQLITE_TEXT:
                                 row.get(i) = SQValue(SQValue::TYPE::TEXT, string(reinterpret_cast<const char*>(sqlite3_column_text(preparedStatement, i))));
                                 break;
+
                             case SQLITE_BLOB:
-                                row.get(i) = SQValue(SQValue::TYPE::BLOB, string(static_cast<const char*>(sqlite3_column_blob(preparedStatement, i)), sqlite3_column_bytes(preparedStatement, i)));
-                                break;
+                            {
+                                const char* blobData = static_cast<const char*>(sqlite3_column_blob(preparedStatement, i));
+                                const int blobSize = sqlite3_column_bytes(preparedStatement, i);
+                                row.get(i) = SQValue(SQValue::TYPE::BLOB, blobData ? string(blobData, blobSize) : string());
+                            }
+                            break;
+
                             case SQLITE_NULL:
                                 row.get(i) = SQValue();
                                 break;
@@ -2673,16 +2931,38 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
                     break;
                 }
             }
+
+            // Expand all query parameters so that we have complete queries for replication and logging.
+            char* expanded = sqlite3_expanded_sql(preparedStatement);
+            if (!expanded) {
+                // Error out if expansion failed.
+                SWARN("sqlite3_expanded_sql failed for: " << sql.substr(0, MAX_LOG_QUERY_SIZE));
+                error = SQLITE_NOMEM;
+            } else {
+                // Expansion suceeded.
+                // If the query succeeded and we were passed a string to store the expanded version in, do that now.
+                if (expandedSql && error == SQLITE_OK) {
+                    *expandedSql += expanded;
+                }
+
+                // We store boundExpandedSql regardless, as we will use it for logging even if queries failed.
+                boundExpandedSql += expanded;
+
+                // Done.
+                sqlite3_free(expanded);
+            }
+
             sqlite3_finalize(preparedStatement);
-        } while (*statementRemainder != 0 && error == SQLITE_OK);
+        }
 
         extErr = sqlite3_extended_errcode(db);
+        busyWait.logRecovery(error);
         if (error != SQLITE_BUSY || extErr == SQLITE_BUSY_SNAPSHOT) {
             break;
         }
         SWARN("sqlite3 returned SQLITE_BUSY on try #"
               << (tries + 1) << " of " << MAX_TRIES << ". "
-              << "Extended error code: " << sqlite3_extended_errcode(db) << ". "
+              << "Extended error code: " << extErr << ". "
               << (((tries + 1) < MAX_TRIES) ? "Sleeping 1 second and re-trying." : "No more retries."));
 
         // Avoid the sleep after the last try.
@@ -2691,10 +2971,12 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
         }
     }
 
+    const string& sqlForLogging = boundExpandedSql.empty() ? sql : boundExpandedSql;
+
     if (error == SQLITE_CORRUPT) {
         if (extErr == SQLITE_CORRUPT_INDEX) {
             // Avoid logging queries so long that we need dozens of lines to log them.
-            string sqlToLog = sql.substr(0, 40000);
+            string sqlToLog = sqlForLogging.substr(0, MAX_LOG_QUERY_SIZE);
             SRedactSensitiveValues(sqlToLog);
             SALERT("ENSURE_BUGBOT Database index corruption was detected.", {{"query", sqlToLog}});
         } else {
@@ -2703,12 +2985,12 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
     }
 
     uint64_t elapsed = STimeNow() - startTime;
-    if (!skipInfoWarn && ((int64_t)elapsed > warnThreshold || (int64_t)elapsed > 10000)) {
+    if (!skipInfoWarn && ((int64_t) elapsed > warnThreshold || (int64_t) elapsed > 10000)) {
         // Avoid logging queries so long that we need dozens of lines to log them.
-        string sqlToLog = sql.substr(0, 40000);
+        string sqlToLog = sqlForLogging.substr(0, MAX_LOG_QUERY_SIZE);
         SRedactSensitiveValues(sqlToLog);
 
-        if ((int64_t)elapsed > warnThreshold) {
+        if ((int64_t) elapsed > warnThreshold) {
             if (isSyncThread) {
                 SWARN("Slow query sync ("
                       << "loops: " << numLoops << ", "
@@ -2729,7 +3011,7 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
 
     // Log this if enabled
     if (_g_sQueryLogFP) {
-        string sqlToLog = sql.substr(0, 20000);
+        string sqlToLog = sqlForLogging.substr(0, MAX_LOG_QUERY_SIZE);
 
         // Log this query as an SQL statement ready for insertion
         const string& dbFilename = sqlite3_db_filename(db, "main");
@@ -2741,16 +3023,17 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
     // Only OK and commit conflicts are allowed without warning because they're the only "successful" results that we expect here.
     // OK means it succeeds, conflicts will get retried further up the call stack.
     if (error != SQLITE_OK && extErr != SQLITE_BUSY_SNAPSHOT && !skipInfoWarn) {
-        string sqlToLog = sql.substr(0, 20000);
+        string sqlToLog = sqlForLogging.substr(0, MAX_LOG_QUERY_SIZE);
         SRedactSensitiveValues(sqlToLog);
 
         // We don't warn for constraints errors because sometimes they're allowed, and BedrockCore.cpp will warn for the ones that aren't.
         // This prevents creating bugbot issues for the allowed cases. We still log as INFO though so we can diagnose the query with the problem.
         // We also don't warn for `interrupt` because it generally means a timeout which is handled separately.
         if (error == SQLITE_CONSTRAINT || error == SQLITE_INTERRUPT) {
-            SINFO("'" << e << "', query failed with error #" << error << " (" << sqlite3_errmsg(db) << "): " << sqlToLog);
+            SINFO("query failed with error #" << error << " (" << sqlite3_errmsg(db) << "): " << sqlToLog);
+            SLogStackTrace(LOG_INFO);
         } else {
-            SWARN("'" << e << "', query failed with error #" << error << " (" << sqlite3_errmsg(db) << "): " << sqlToLog);
+            SWARN("query failed with error #" << error << " (" << sqlite3_errmsg(db) << "): " << sqlToLog);
         }
     }
 
@@ -2763,14 +3046,15 @@ int SQuery(sqlite3* db, const char* e, const string& sql, SQResult& result, int6
 
 // --------------------------------------------------------------------------
 // Creates a table, if not there, or verifies it's defined correctly
-bool SQVerifyTable(sqlite3* db, const string& tableName, const string& sql) {
+bool SQVerifyTable(sqlite3* db, const string& tableName, const string& sql)
+{
     // First, see if it's there
     SQResult result;
-    SASSERT(!SQuery(db, "SQVerifyTable", "SELECT * FROM sqlite_master WHERE tbl_name=" + SQ(tableName), result));
+    SASSERT(!SQuery(db, "SELECT * FROM sqlite_master WHERE tbl_name=" + SQ(tableName), result));
     if (result.empty()) {
         // Table doesn't already exist, create it
         SINFO("Creating '" << tableName << "'");
-        SASSERT(!SQuery(db, "SQVerifyTable", sql));
+        SASSERT(!SQuery(db, sql));
         return true; // Created new table
     } else {
         // Table exists, verify it's correct
@@ -2780,9 +3064,10 @@ bool SQVerifyTable(sqlite3* db, const string& tableName, const string& sql) {
     }
 }
 
-bool SQVerifyTableExists(sqlite3* db, const string& tableName) {
+bool SQVerifyTableExists(sqlite3* db, const string& tableName)
+{
     SQResult result;
-    SASSERT(!SQuery(db, "SQVerifyTable", "SELECT * FROM sqlite_master WHERE tbl_name=" + SQ(tableName), result));
+    SASSERT(!SQuery(db, "SELECT * FROM sqlite_master WHERE tbl_name=" + SQ(tableName), result));
     return !result.empty();
 }
 
@@ -2807,7 +3092,8 @@ string SGetCurrentExceptionName()
     return exceptionName;
 }
 
-void STerminateHandler(void) {
+void STerminateHandler(void)
+{
     // Alert.
     SALERT("Terminating with uncaught exception '" << SGetCurrentExceptionName() << "'.");
 
@@ -2815,9 +3101,10 @@ void STerminateHandler(void) {
     abort();
 }
 
-bool SIsValidSQLiteDateModifier(const string& modifier) {
+bool SIsValidSQLiteDateModifier(string_view modifier)
+{
     // See: https://www.sqlite.org/lang_datefunc.html
-    list<string> parts = SParseList(SToUpper(modifier));
+    list<string> parts = SParseList(SToUpper(modifier.empty() ? "" : string(modifier)));
     for (const string& part : parts) {
         // Simple regexp validation
         if (SREMatch("^(\\+|-)\\d{1,8} (SECOND)S?$", part)) {
@@ -2842,31 +3129,27 @@ bool SIsValidSQLiteDateModifier(const string& modifier) {
     return true;
 }
 
-bool SREMatch(const string& regExp, const string& input, bool caseSensitive, bool partialMatch, vector<string>* matches, size_t startOffset, size_t* matchOffset) {
-    int errornumber = 0;
-    PCRE2_SIZE erroroffset = 0;
-    uint32_t matchFlags = 0;
+bool SREMatch(string_view regExp, string_view input, bool caseSensitive, bool partialMatch, vector<string>* matches, size_t startOffset, size_t* matchOffset)
+{
+    return SREMatch(SRECompile(regExp, caseSensitive), input, partialMatch, matches, startOffset, matchOffset);
+}
 
-    // These require full-string matches as that's the historical way this function works.
-    uint32_t compileFlags = partialMatch ? 0 : PCRE2_ANCHORED | PCRE2_ENDANCHORED;
-    if (!caseSensitive) {
-        compileFlags |= PCRE2_CASELESS;
-    }
-    pcre2_code* re = pcre2_compile((PCRE2_SPTR8)regExp.c_str(), PCRE2_ZERO_TERMINATED, compileFlags, &errornumber, &erroroffset, 0);
-    if (!re) {
-        STHROW("Bad regex: " + regExp);
-    }
-
-    pcre2_match_context* matchContext = pcre2_match_context_create(0);
-    pcre2_set_depth_limit(matchContext, 1000);
-    pcre2_match_data* matchData = pcre2_match_data_create_from_pattern(re, 0);
-
-    int result = pcre2_match(re, (PCRE2_SPTR8)input.c_str() + startOffset, input.size() - startOffset, 0, matchFlags, matchData, matchContext);
-
-    // Clear out existing matches.
+bool SREMatch(const SRECompiledRegex& regExp, string_view input, bool partialMatch, vector<string>* matches, size_t startOffset, size_t* matchOffset)
+{
     if (matches) {
         matches->clear();
     }
+    if (startOffset > input.size()) {
+        return false;
+    }
+
+    // These require full-string matches as that's the historical way this function works.
+    uint32_t matchFlags = partialMatch ? 0 : PCRE2_ANCHORED | PCRE2_ENDANCHORED;
+    pcre2_match_context* matchContext = pcre2_match_context_create(0);
+    pcre2_set_depth_limit(matchContext, 1000);
+    pcre2_match_data* matchData = pcre2_match_data_create_from_pattern(static_cast<pcre2_code*>(regExp.regex), 0);
+
+    int result = pcre2_match(static_cast<pcre2_code*>(regExp.regex), (PCRE2_SPTR8) (input.empty() ? "" : input.data()) + startOffset, input.size() - startOffset, 0, matchFlags, matchData, matchContext);
 
     // If the caller wanted to receive matches, and we have them, figure them out.
     if (result > 0 && matches) {
@@ -2878,26 +3161,31 @@ bool SREMatch(const string& regExp, const string& input, bool caseSensitive, boo
             if (start == PCRE2_UNSET || end == PCRE2_UNSET) {
                 continue;
             }
-            matches->push_back(input.substr(startOffset + start, end - start));
+            matches->emplace_back(input.substr(startOffset + start, end - start));
             if (i == 0 && matchOffset) {
                 *matchOffset = startOffset + start;
             }
         }
     }
 
-    pcre2_code_free(re);
     pcre2_match_context_free(matchContext);
     pcre2_match_data_free(matchData);
 
     return result > 0;
 }
 
-vector<vector <string>> SREMatchAll(const string& regExp, const string& input, bool caseSensitive) {
+vector<vector<string>> SREMatchAll(string_view regExp, string_view input, bool caseSensitive)
+{
+    return SREMatchAll(SRECompile(regExp, caseSensitive), input);
+}
+
+vector<vector<string>> SREMatchAll(const SRECompiledRegex& regExp, string_view input)
+{
     vector<vector<string>> returnValue;
     vector<string> matches;
     size_t startOffset = 0;
     size_t matchOffset = 0;
-    while(SREMatch(regExp, input, caseSensitive, true, &matches, startOffset, &matchOffset)) {
+    while (SREMatch(regExp, input, true, &matches, startOffset, &matchOffset)) {
         returnValue.push_back(matches);
         startOffset = matchOffset + matches[0].size();
     }
@@ -2905,44 +3193,90 @@ vector<vector <string>> SREMatchAll(const string& regExp, const string& input, b
     return returnValue;
 }
 
-string SREReplace(const string& regExp, const string& input, const string& replacement, bool caseSensitive) {
-    char* output = nullptr;
-    size_t outSize = 0;
+SRECompiledRegex::SRECompiledRegex(void* regex) : regex(regex)
+{
+}
+
+SRECompiledRegex::~SRECompiledRegex()
+{
+    pcre2_code_free(static_cast<pcre2_code*>(regex));
+}
+
+SRECompiledRegex::SRECompiledRegex(SRECompiledRegex&& other) noexcept : regex(other.regex)
+{
+    other.regex = nullptr;
+}
+
+SRECompiledRegex& SRECompiledRegex::operator=(SRECompiledRegex&& other) noexcept
+{
+    if (this != &other) {
+        pcre2_code_free(static_cast<pcre2_code*>(regex));
+        regex = other.regex;
+        other.regex = nullptr;
+    }
+    return *this;
+}
+
+SRECompiledRegex SRECompile(string_view regExp, bool caseSensitive)
+{
     int errornumber = 0;
     PCRE2_SIZE erroroffset = 0;
     uint32_t compileFlags = caseSensitive ? 0 : PCRE2_CASELESS;
-    uint32_t substituteFlags = PCRE2_SUBSTITUTE_GLOBAL | PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
-    pcre2_code* re = pcre2_compile((PCRE2_SPTR8)regExp.c_str(), PCRE2_ZERO_TERMINATED, compileFlags, &errornumber, &erroroffset, 0);
-    if (!re) {
+    pcre2_code* regex = pcre2_compile((PCRE2_SPTR8) (regExp.empty() ? "" : regExp.data()), regExp.size(), compileFlags, &errornumber, &erroroffset, 0);
+    if (!regex) {
         STHROW("Bad regex: " + regExp);
     }
+    return SRECompiledRegex(regex);
+}
+
+string SREReplace(string_view regExp, string_view input, string_view replacement, bool caseSensitive)
+{
+    return SREReplace(SRECompile(regExp, caseSensitive), input, replacement);
+}
+
+string SREReplace(const SRECompiledRegex& regExp, string_view input, string_view replacement)
+{
+    char* output = nullptr;
+    size_t outSize = 0;
+    uint32_t substituteFlags = PCRE2_SUBSTITUTE_GLOBAL | PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
     pcre2_match_context* matchContext = pcre2_match_context_create(0);
     pcre2_set_depth_limit(matchContext, 1000);
     for (int i = 0; i < 2; i++) {
-        int result = pcre2_substitute(re, (PCRE2_SPTR8)input.c_str(), input.size(), 0, substituteFlags, 0, matchContext, (PCRE2_SPTR8)replacement.c_str(), replacement.size(), (PCRE2_UCHAR*)output, &outSize);
+        int result = pcre2_substitute(static_cast<pcre2_code*>(regExp.regex), (PCRE2_SPTR8) (input.empty() ? "" : input.data()), input.size(), 0, substituteFlags, 0, matchContext, (PCRE2_SPTR8) (replacement.empty() ? "" : replacement.data()), replacement.size(), (PCRE2_UCHAR*) output, &outSize);
         if (i == 0 && result == PCRE2_ERROR_NOMEMORY) {
             // This is the expected case on the first run, there's not enough space to store the result, so we allocate the space and do it again.
-            output = (char*)malloc(outSize);
+            output = (char*) malloc(outSize);
         } else if (result < 0) {
             SHMMM("Regex replacement failed with result " << result << ", returning nothing.");
-            output = (char*)malloc(1);
+            if (output) {
+                free(output);
+            }
+            output = (char*) malloc(1);
             *output = 0;
             break;
         }
     }
-    string outputString(output);
-    pcre2_code_free(re);
+
+    string outputString;
+    if (output) {
+        outputString = output;
+        free(output);
+    }
+
     pcre2_match_context_free(matchContext);
-    free(output);
 
     return outputString;
 }
 
-void SRedactSensitiveValues(string& s) {
+void SRedactSensitiveValues(string& s)
+{
     // This code removing authTokens is a quick fix and should be removed once https://github.com/Expensify/Expensify/issues/144185 is done.
     // The message may be truncated midway through the authToken, so there may not be a closing quote (") at the end of
     // the authToken, so we need to optionally match the closing quote with a question mark (?).
     s = SREReplace("\"authToken\":\".*\"?", s, "\"authToken\":<REDACTED>");
+
+    // authTokens also appear as URL query parameters, for example inside stored redirect URLs.
+    s = SREReplace("authToken=[^&\"'\\s]+", s, "authToken=<REDACTED>");
 
     // Redact queries that contain encrypted fields since there's no value in logging them.
     s = SREReplace("v[0-9]+:[0-9A-F]{10,}", s, "<REDACTED>");
@@ -2954,290 +3288,361 @@ void SRedactSensitiveValues(string& s) {
     s = SREReplace(R"(\"edits\":\[.*?\])", s, "\"edits\":[\"REDACTED\"]");
 }
 
-SStopwatch::SStopwatch() {
+SStopwatch::SStopwatch()
+{
     start();
     alarmDuration.store(0);
 }
 
-SStopwatch::SStopwatch(uint64_t alarm) {
+SStopwatch::SStopwatch(uint64_t alarm)
+{
     startTime.store(0);
     alarmDuration.store(alarm);
 }
 
-uint64_t SStopwatch::elapsed() const {
+uint64_t SStopwatch::elapsed() const
+{
     return STimeNow() - startTime.load();
 }
 
-uint64_t SStopwatch::ringing() const {
+uint64_t SStopwatch::ringing() const
+{
     return alarmDuration.load() && (elapsed() > alarmDuration.load());
 }
 
-void SStopwatch::start() {
+void SStopwatch::start()
+{
     startTime.store(STimeNow());
 }
 
-bool SStopwatch::ding() {
-    if (!ringing())
+bool SStopwatch::ding()
+{
+    if (!ringing()) {
         return false;
+    }
     start();
     return true;
 }
 
-void SLogLevel(int level) {
+void SLogLevel(int level)
+{
     _g_SLogMask = LOG_UPTO(level);
     setlogmask(_g_SLogMask);
 }
 
-SAutoThreadPrefix::SAutoThreadPrefix(const SData& request) {
-    // Retain the old prefix
+SAutoThreadPrefix::SAutoThreadPrefix(const SData& request)
+{
+    // Retain the old values
     oldPrefix = SThreadLogPrefix;
+    oldLogParam = SThreadLogParam;
+    oldCommand = SThreadLogCommand;
     const string requestID = request.isSet("requestID") ? request["requestID"] : "xxxxxx";
-    SLogSetThreadPrefix(requestID + (request.isSet("logParam") ? " " + request["logParam"] : "") + " ");
+    SThreadLogPrefix = requestID;
+    SThreadLogParam = request.isSet("logParam") ? request["logParam"] : "we@dont.know";
+    SThreadLogCommand = request.methodLine;
 }
 
-SAutoThreadPrefix::SAutoThreadPrefix(const string& rID) {
+SAutoThreadPrefix::SAutoThreadPrefix(const string& rID)
+{
+    // This overload is used for sub-scopes (e.g. an individual HTTPS transaction) that have their own request ID
+    // but aren't themselves a command, so we leave SThreadLogCommand as whatever the enclosing command set it to.
     oldPrefix = SThreadLogPrefix;
-    const string requestID = rID.empty() ? "xxxxxx" : rID;
-    SLogSetThreadPrefix(requestID + " ");
+    oldLogParam = SThreadLogParam;
+    oldCommand = SThreadLogCommand;
+    SThreadLogPrefix = rID.empty() ? "xxxxxx" : rID;
+    SThreadLogParam = "we@dont.know";
 }
 
-SAutoThreadPrefix::~SAutoThreadPrefix() {
-    SLogSetThreadPrefix(oldPrefix);
+SAutoThreadPrefix::~SAutoThreadPrefix()
+{
+    SThreadLogPrefix = move(oldPrefix);
+    SThreadLogParam = move(oldLogParam);
+    SThreadLogCommand = move(oldCommand);
 }
 
-float SToFloat(const string& val) {
-    return (float)atof(val.c_str());
+float SToFloat(const string& val)
+{
+    return (float) atof(val.c_str());
 }
 
-int SToInt(const string& val) {
+int SToInt(const string& val)
+{
     return atoi(val.c_str());
 }
 
-int64_t SToInt64(const string& val) {
+int64_t SToInt64(const string& val)
+{
     return atoll(val.c_str());
 }
 
-uint64_t SToUInt64(const string& val) {
+uint64_t SToUInt64(const string& val)
+{
     return strtoull(val.c_str(), NULL, 10);
 }
 
-bool SContains(const list<string>& valueList, const char* value) {
-    return ::find(valueList.begin(), valueList.end(), string(value)) != valueList.end();
+bool SContains(const list<string>& valueList, const char* value)
+{
+    return SContains(valueList, string_view(value));
 }
 
-bool SContains(const string& haystack, const string& needle) {
-    return haystack.find(needle) != string::npos;
+bool SContains(string_view haystack, string_view needle)
+{
+    return haystack.find(needle) != string_view::npos;
 }
 
-bool SContains(const string& haystack, char needle) {
-    return haystack.find(needle) != string::npos;
+bool SContains(string_view haystack, char needle)
+{
+    return haystack.find(needle) != string_view::npos;
 }
 
-bool SContains(const STable& nameValueMap, const string& name) {
-    return (nameValueMap.find(name) != nameValueMap.end());
+bool SContains(const STable& nameValueMap, const string& name)
+{
+    return nameValueMap.find(name) != nameValueMap.end();
 }
 
-bool SIEquals(const string& lhs, const string& rhs) {
-    return !strcasecmp(lhs.c_str(), rhs.c_str());
+bool SIEquals(string_view lhs, string_view rhs)
+{
+    lhs = lhs.substr(0, lhs.find('\0'));
+    rhs = rhs.substr(0, rhs.find('\0'));
+    return lhs.size() == rhs.size() && (lhs.empty() || strncasecmp(lhs.data(), rhs.data(), lhs.size()) == 0);
 }
 
-bool SEndsWith(const string& haystack, const string& needle) {
-    if (needle.size() > haystack.size())
-        return false;
-    else
-        return (haystack.substr(haystack.size() - needle.size()) == needle);
+bool SEndsWith(string_view haystack, string_view needle)
+{
+    return needle.size() <= haystack.size() && haystack.substr(haystack.size() - needle.size()) == needle;
 }
 
-string SStripAllBut(const string& lhs, const string& chars) {
+string SStripAllBut(string_view lhs, string_view chars)
+{
     return SStrip(lhs, chars, true);
 }
 
-string SStripNonNum(const string& lhs) {
+string SStripNonNum(string_view lhs)
+{
     return SStripAllBut(lhs, "0123456789");
 }
 
-string SEscape(const string& lhs, const string& unsafe, char escaper) {
+string SEscape(const string& lhs, const string& unsafe, char escaper)
+{
     return SEscape(lhs.c_str(), unsafe, escaper);
 }
 
-string SUnescape(const string& lhs, char escaper) {
+string SUnescape(const string& lhs, char escaper)
+{
     return SUnescape(lhs.c_str(), escaper);
 }
 
-string SStripTrim(const string& lhs) {
+string SStripTrim(string_view lhs)
+{
     return STrim(SStrip(lhs));
 }
 
-string SBefore(const string& value, const string& needle) {
+string SBefore(string_view value, string_view needle)
+{
     size_t pos = value.find(needle);
-    if (pos == string::npos)
+    if (pos == string_view::npos || pos == 0) {
         return "";
-    else
-        return value.substr(0, pos);
+    } else {
+        return string(value.substr(0, pos));
+    }
 }
 
-string SAfter(const string& value, const string& needle) {
+string SAfter(string_view value, string_view needle)
+{
     size_t pos = value.find(needle);
-    if (pos == string::npos)
+    if (pos == string_view::npos || pos + needle.size() == value.size()) {
         return "";
-    else
-        return value.substr(pos + needle.size());
+    } else {
+        return string(value.substr(pos + needle.size()));
+    }
 }
 
-string SAfterLastOf(const string& value, const string& needle) {
+string SAfterLastOf(string_view value, string_view needle)
+{
     size_t pos = value.find_last_of(needle);
-    if (pos == string::npos)
+    if (pos == string_view::npos || pos + 1 == value.size()) {
         return "";
-    else
-        return value.substr(pos + 1);
+    } else {
+        return string(value.substr(pos + 1));
+    }
 }
 
-string SAfterUpTo(const string& value, const string& after, const string& upTo) {
-    return (SBefore(SAfter(value, after), upTo));
+string SAfterUpTo(string_view value, string_view after, string_view upTo)
+{
+    size_t pos = value.find(after);
+    return pos == string_view::npos ? "" : SBefore(value.substr(pos + after.size()), upTo);
 }
 
-void SAppend(string& lhs, const void* rhs, int num) {
+void SAppend(string& lhs, const void* rhs, int num)
+{
     size_t oldSize = lhs.size();
     lhs.resize(oldSize + num);
     memcpy(&lhs[oldSize], rhs, num);
 }
 
-void SAppend(string& lhs, const string& rhs) {
+void SAppend(string& lhs, const string& rhs)
+{
     lhs += rhs;
 }
 
-int SParseHTTP(const string& buffer, string& methodLine, STable& nameValueMap, string& content) {
-    return SParseHTTP(buffer.c_str(), (int)buffer.size(), methodLine, nameValueMap, content);
+int SParseHTTP(string_view buffer, string& methodLine, STable& nameValueMap, string& content)
+{
+    return SParseHTTP(buffer.empty() ? "" : buffer.data(), buffer.size(), methodLine, nameValueMap, content);
 }
 
-string SComposeHTTP(const string& methodLine, const STable& nameValueMap, const string& content) {
+string SComposeHTTP(const string& methodLine, const STable& nameValueMap, const string& content)
+{
     string buffer;
     SComposeHTTP(buffer, methodLine, nameValueMap, content);
     return buffer;
 }
 
-string SComposeHost(const string& host, int port) {
-    return (host + ":" + SToStr(port));
+string SComposeHost(string_view host, int port)
+{
+    return host + ":" + SToStr(port);
 }
 
-bool SHostIsValid(const string& host) {
+bool SHostIsValid(string_view host)
+{
     string domain;
     uint16_t port = 0;
     return SParseHost(host, domain, port);
 }
 
-string SGetDomain(const string& host) {
+string SGetDomain(string_view host)
+{
     string domain;
     uint16_t ignore;
-    if (SParseHost(host, domain, ignore))
+    if (SParseHost(host, domain, ignore)) {
         return domain;
-    else
-        return host;
+    } else {
+        return host.empty() ? "" : string(host);
+    }
 }
 
-string SDecodeURIComponent(const string& value) {
-    return SDecodeURIComponent(value.c_str(), (int)value.size());
+string SDecodeURIComponent(string_view value)
+{
+    return value.empty() ? "" : SDecodeURIComponent(value.data(), (int) value.size());
 }
 
-bool SParseList(const string& value, list<string>& valueList, char separator) {
-    return SParseList(value.c_str(), valueList, separator);
+bool SParseList(const char* value, list<string>& valueList, char separator)
+{
+    return SParseList(string_view(value), valueList, separator);
 }
 
-list<string> SParseList(const string& value, char separator) {
+list<string> SParseList(string_view value, char separator)
+{
     list<string> valueList;
     SParseList(value, valueList, separator);
     return valueList;
 }
 
-string SGetJSONArrayFront(const string& jsonArray) {
-    list<string> l = SParseJSONArray(jsonArray);
-    return l.empty() ? "" : l.front();
-};
-
-string SToStr(const sockaddr_in& addr) {
+string SToStr(const sockaddr_in& addr)
+{
     return SToStr(inet_ntoa(addr.sin_addr)) + ":" + SToStr(ntohs(addr.sin_port));
 }
 
-ostream& operator<<(ostream& os, const sockaddr_in& addr) {
+ostream& operator<<(ostream& os, const sockaddr_in& addr)
+{
     return os << SToStr(addr);
 }
 
-string SQ(const char* val) {
+string SQ(const char* val)
+{
     return "'" + SEscape(val, "'", '\'') + "'";
 }
 
-string SQ(const string& val) {
-    return SQ(val.c_str());
+string SQ(const string& val)
+{
+    return SQ(string_view(val));
 }
 
-string SQ(int val) {
+string SQ(string_view val)
+{
+    return val.empty() ? "''" : "'" + SEscape(val.data(), "'", '\'', val.size()) + "'";
+}
+
+string SQ(int val)
+{
     return SToStr(val);
 }
 
-string SQ(unsigned val) {
+string SQ(unsigned val)
+{
     return SToStr(val);
 }
 
-string SQ(uint64_t val) {
+string SQ(uint64_t val)
+{
     return SToStr(val);
 }
 
-string SQ(int64_t val) {
+string SQ(int64_t val)
+{
     return SToStr(val);
 }
 
-string SQ(double val) {
+string SQ(double val)
+{
     return SToStr(val);
 }
 
-int SQuery(sqlite3* db, const char* e, const string& sql, int64_t warnThreshold, bool skipInfoWarn) {
+int SQuery(sqlite3* db, const string& sql, int64_t warnThreshold, bool skipInfoWarn)
+{
     SQResult ignore;
-    return SQuery(db, e, sql, ignore, warnThreshold, skipInfoWarn);
+    return SQuery(db, sql, ignore, warnThreshold, skipInfoWarn);
 }
 
-string SUNQUOTED_TIMESTAMP(uint64_t when) {
+int SQuery(sqlite3* db, const string& sql, sqlite3_qrf_spec* spec)
+{
+    SQResult ignore;
+    // Warn threshold doesn't matter if skipInfoWarn is set.
+    return SQuery(db, sql, ignore, 0, true, spec);
+}
+
+int SQuery(sqlite3* db, const string& sql, const map<string, SQliteParameter>& params, int64_t warnThreshold, bool skipInfoWarn)
+{
+    SQResult ignore;
+    return SQuery(db, sql, ignore, warnThreshold, skipInfoWarn, nullptr, params);
+}
+
+int SQuery(sqlite3* db, const string& sql, const map<string, SQliteParameter>& params, SQResult& result, int64_t warnThreshold, bool skipInfoWarn, sqlite3_qrf_spec* spec)
+{
+    return SQuery(db, sql, result, warnThreshold, skipInfoWarn, spec, params);
+}
+
+string SUNQUOTED_TIMESTAMP(uint64_t when)
+{
     return SComposeTime("%Y-%m-%d %H:%M:%S", when);
 }
 
-string STIMESTAMP(uint64_t when) {
+string STIMESTAMP(uint64_t when)
+{
     return SQ(SUNQUOTED_TIMESTAMP(when));
 }
 
-string SUNQUOTED_CURRENT_TIMESTAMP() {
+string SUNQUOTED_CURRENT_TIMESTAMP()
+{
     return SUNQUOTED_TIMESTAMP(STimeNow());
 }
 
-string SCURRENT_TIMESTAMP() {
+string SCURRENT_TIMESTAMP()
+{
     return STIMESTAMP(STimeNow());
 }
 
-bool STableComp::operator()(const string& s1, const string& s2) const {
+bool STableComp::operator()(const string& s1, const string& s2) const
+{
     return lexicographical_compare(s1.begin(), s1.end(), s2.begin(), s2.end(), nocase_compare());
 }
 
-bool STableComp::nocase_compare::operator()(const unsigned char& c1, const unsigned char& c2) const {
+bool STableComp::nocase_compare::operator()(const unsigned char& c1, const unsigned char& c2) const
+{
     return tolower(c1) < tolower(c2);
 }
 
-SString::SString() {
-}
-
-SString& SString::operator=(const char& from) {
-    string::operator=(from);
-    return *this;
-}
-
-SString& SString::operator=(const unsigned char& from) {
-    string::operator=(from);
-    return *this;
-}
-
-SString& SString::operator=(const bool from) {
-    string::operator=(from ? "true" : "false");
-    return *this;
-}
-
-double SGetCPUUserTime() {
+double SGetCPUUserTime()
+{
     struct rusage usage;
     getrusage(RUSAGE_THREAD, &usage);
 
@@ -3245,7 +3650,8 @@ double SGetCPUUserTime() {
     return static_cast<double>(usage.ru_utime.tv_sec) * 1e6 + static_cast<double>(usage.ru_utime.tv_usec);
 }
 
-bool SExecShell(const string& cmd, string* output) {
+bool SExecShell(const string& cmd, string* output)
+{
     string fullCmd = cmd;
     if (output) {
         fullCmd += " 2>&1";  // Capture stderr too when output is requested

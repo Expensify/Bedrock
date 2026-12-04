@@ -2,10 +2,11 @@
 #include "BedrockCommand.h"
 #include "BedrockPortPlugin.h"
 class BedrockServer;
+class SQLitePeer;
 
 // Simple plugin system to add functionality to a node at runtime.
 class BedrockPlugin : public BedrockPortPlugin {
-  public:
+public:
     // We use these sizes to make sure the storage engine does not silently truncate data. We throw an exception
     // instead.
     static constexpr int64_t MAX_SIZE_QUERY = 1024 * 1024;
@@ -23,7 +24,7 @@ class BedrockPlugin : public BedrockPortPlugin {
     static void verifyAttributeBool(const SData& request, const string& name, bool require = true);
     static void verifyAttributeDate(const SData& request, const char* key, bool require);
 
-    BedrockPlugin(BedrockServer& s);
+    BedrockPlugin(BedrockServer& s, function<void()> afterCommitCallback = {});
     virtual ~BedrockPlugin();
 
     // Returns a version string indicating the version of this plugin. This needs to be implemented in a thread-safe
@@ -39,6 +40,10 @@ class BedrockPlugin : public BedrockPortPlugin {
     // Called at some point during initiation to allow the plugin to verify/change the database schema.
     virtual void upgradeDatabase(SQLite& db);
 
+    // Called once after upgradeDatabase has completed, allowing plugins to read from the DB at startup.
+    // This runs on the sync thread before any commands are processed.
+    virtual void initializeFromDB(SQLite& db);
+
     // The plugin can register any number of timers it wants. When any of them `ding`, then the `timerFired`
     // function will be called, and passed the timer that is dinging.
     set<SStopwatch*> timers;
@@ -46,19 +51,28 @@ class BedrockPlugin : public BedrockPortPlugin {
 
     // Below here are several functions for allowing plugins to open a port and accept their own connections.
     // Returns "host:port" on which to listen, or empty if none
-    virtual string getPort() override { return ""; }
+    virtual string getPort() override
+    {
+        return "";
+    }
 
     // Called when a socket is accepted on this plugin's port
-    virtual void onPortAccept(STCPManager::Socket* s) override {}
+    virtual void onPortAccept(STCPManager::Socket* s) override
+    {
+    }
 
     // Called when a socket receives input
     // request: optional request to queue internally
-    virtual void onPortRecv(STCPManager::Socket* s, SData& request) override { }
+    virtual void onPortRecv(STCPManager::Socket* s, SData& request) override
+    {
+    }
 
     // After processing the request from this plugin, this is called to send the response
     // response The response from the processed request
     // s        Optional socket from which this request was received
-    virtual void onPortRequestComplete(const BedrockCommand& command, STCPManager::Socket* s) { }
+    virtual void onPortRequestComplete(const BedrockCommand& command, STCPManager::Socket* s)
+    {
+    }
 
     virtual bool preventAttach();
 
@@ -66,25 +80,43 @@ class BedrockPlugin : public BedrockPortPlugin {
     // If a plugin makes it's own connections to the database, it should use this function to
     // close those connections. A plugin that implements this should expect it will be called
     // multiple times. The subsequent calls should be a no-op.
-    virtual void onDetach() {}
+    virtual void onDetach()
+    {
+    }
 
     // Called when a client or plugin requests that the BedrockServer re-attache to the database.
     // If a plugin makes it's own connections to the database, it should use this function to
     // re-open those connections if not handled elsewhere in the plugin.
-    virtual void onAttach() {}
+    virtual void onAttach()
+    {
+    }
 
     // Called when a node changes state
-    virtual void stateChanged(SQLite& db, SQLiteNodeState newState) {}
+    virtual void stateChanged(SQLite& db, SQLiteNodeState newState)
+    {
+    }
+
+    // Called when a peer node logs in, so a plugin can send it any state it needs to replicate (e.g. in-memory data
+    // that isn't stored in the database).
+    virtual void onNodeLogin(SQLitePeer* peer)
+    {
+    }
 
     // Called when the sync thread is finishing, before destroying DB handles.
-    virtual void serverStopping() {}
+    virtual void serverStopping()
+    {
+    }
 
     // Should a conflict on the given tableName/indexName result in locking the associated database page when we try to commit again?
     virtual bool shouldLockCommitPageOnConflict(const string& conflictLocation) const;
 
     // Map of plugin names to functions that will return a new plugin of the given type.
-    static map<string, function<BedrockPlugin*(BedrockServer&)>> g_registeredPluginList;
+    static map<string, function<BedrockPlugin* (BedrockServer&)>> g_registeredPluginList;
 
     // Reference to the BedrockServer object that owns this plugin.
     BedrockServer& server;
+
+    // This will be called every time a commit is successfully finished, both in leader and
+    // follower nodes.
+    const function<void()> afterCommitCallback;
 };

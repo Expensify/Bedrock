@@ -1,8 +1,13 @@
 #include <iostream>
+#include <memory>
+#include <unistd.h>
 
 #include <libstuff/SData.h>
 #include <libstuff/libstuff.h>
 #include <test/lib/BedrockTester.h>
+#include <test/lib/BedrockTestPath.h>
+#include <test/lib/ConsoleOutputWriter.h>
+#include <test/lib/NcursesOutputWriter.h>
 #include <libstuff/SSSLState.h>
 
 /*
@@ -11,16 +16,26 @@
  * -except          : comma separated list of tests to skip.
  * -dontStartServer : Doesn't start the server, just prints the command that would have been run.
  * -wait            : Waits before running tests, in case you want to connect with the debugger.
+ * -useNewOutput    : Show the live test dashboard for a single run with stdin/stdout/stderr on terminals (default).
+ *                   Repeated runs or redirected streams use console output. Pass false for console output.
  */
 
-void sigclean(int sig) {
+static tpunit::NcursesOutputWriter* activeOutput = nullptr;
+
+void sigclean(int sig)
+{
+    if (activeOutput) {
+        activeOutput->restoreAfterSignal();
+    }
     cout << "Got SIGINT, cleaning up." << endl;
     BedrockTester::stopAll();
     cout << "Done." << endl;
     exit(1);
 }
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[])
+{
+    configureBedrockTestPath();
     SData args = SParseCommandLine(argc, argv);
 
     // Catch sigint.
@@ -92,14 +107,36 @@ int main(int argc, char* argv[]) {
         cout << "HCTree enabled" << endl;
     }
 
+    SLogLevel(LOG_INFO);
+    if (args.isSet("-v")) {
+        BedrockTester::VERBOSE_LOGGING = true;
+        SLogLevel(LOG_DEBUG);
+    }
+    if (args.isSet("-q")) {
+        BedrockTester::QUIET_LOGGING = true;
+        SLogLevel(LOG_WARNING);
+    }
+
     int retval = 0;
+    tpunit::ConsoleOutputWriter outputWriter(args.isSet("-v"));
+    unique_ptr<tpunit::NcursesOutputWriter> newOutput;
+    const bool shouldUseNewOutput = !args.isSet("-useNewOutput") ||
+        args["-useNewOutput"].empty() ||
+        args.test("-useNewOutput");
+    if (shouldUseNewOutput && repeatCount == 1 && isatty(STDERR_FILENO) && tpunit::NcursesOutputWriter::available()) {
+        try {
+            newOutput = make_unique<tpunit::NcursesOutputWriter>();
+            activeOutput = newOutput.get();
+        } catch (const runtime_error& error) {
+            cerr << "New test output unavailable: " << error.what() << ". Using console output." << endl;
+        }
+    }
     for (int i = 0; i < repeatCount; i++) {
         try {
             retval = tpunit::Tests::run(include, exclude, before, after, threads, [](){
                 SLogSetThreadName("");
                 SLogSetThreadPrefix("");
-                SLogLevel(LOG_DEBUG);
-            });
+            }, &tpunit::_TestFixture::sorter, newOutput ? static_cast<tpunit::OutputWriter*>(newOutput.get()) : &outputWriter);
         } catch (...) {
             cout << "Unhandled exception running tests!" << endl;
             retval = 1;
@@ -110,6 +147,11 @@ int main(int argc, char* argv[]) {
     SSSLState::freeConfig();
 
     SStopSignalThread();
+
+    if (newOutput) {
+        newOutput->finish();
+        activeOutput = nullptr;
+    }
 
     return retval;
 }

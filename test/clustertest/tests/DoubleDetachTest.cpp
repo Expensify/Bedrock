@@ -3,20 +3,25 @@
 #include <libstuff/SData.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct DoubleDetachTest : tpunit::TestFixture {
+struct DoubleDetachTest : tpunit::TestFixture
+{
     DoubleDetachTest()
         : tpunit::TestFixture("DoubleDetach",
                               BEFORE_CLASS(DoubleDetachTest::setup),
                               AFTER_CLASS(DoubleDetachTest::teardown),
-                              TEST(DoubleDetachTest::testDoubleDetach)) { }
+                              TEST(DoubleDetachTest::testDoubleDetach))
+    {
+    }
 
     BedrockClusterTester* tester;
 
-    void setup() {
+    void setup()
+    {
         tester = new BedrockClusterTester();
     }
 
-    void teardown() {
+    void teardown()
+    {
         delete tester;
     }
 
@@ -24,6 +29,11 @@ struct DoubleDetachTest : tpunit::TestFixture {
     {
         // Test a control command
         BedrockTester& follower = tester->getTester(1);
+
+        SData setPriorityCommand("SetPriority");
+        setPriorityCommand["priority"] = "85";
+        follower.executeWaitVerifyContent(setPriorityCommand, "200", true);
+        ASSERT_TRUE(follower.waitForStatusTerm("priority", "85"));
 
         // Detach
         SData detachCommand("Detach");
@@ -37,6 +47,6 @@ struct DoubleDetachTest : tpunit::TestFixture {
         // Re-attach to make shutdown clean.
         SData attachCommand("Attach");
         follower.executeWaitVerifyContent(attachCommand, "204 ATTACHING", true);
+        ASSERT_TRUE(follower.waitForStatusTerm("priority", "85"));
     }
-
 } __DoubleDetachTest;

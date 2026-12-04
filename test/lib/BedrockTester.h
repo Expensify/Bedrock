@@ -7,8 +7,10 @@
 class SQLite;
 
 class BedrockTester {
-  public:
+public:
     static bool ENABLE_HCTREE;
+    static bool VERBOSE_LOGGING;
+    static bool QUIET_LOGGING;
 
     // This is an allocator for TCP ports, new servers can get new port numbers from this object and return them when
     // they're done.
@@ -41,6 +43,13 @@ class BedrockTester {
     // Start the server. If `wait` is specified, wait until the server is fully up with the command port open and
     // accepting requests. Otherwise, returns as soon as the control port is open and can return `Status`.
     string startServer(bool wait = true);
+
+    // Launch without a readiness check, for tests that expect startup or synchronization to abort.
+    void startServerInBackground();
+
+    // Wait for an expected exit, killing and reaping the child on timeout. Returns false on timeout/error.
+    static bool waitForProcessExit(int pid, int& status, uint64_t timeoutUS = 15'000'000);
+    bool waitForExit(int& status, uint64_t timeoutUS = 15'000'000);
 
     // Stop a server by sending it a signal.
     virtual void stopServer(int signal = SIGTERM);
@@ -84,7 +93,7 @@ class BedrockTester {
     bool readDB(const string& query, SQResult& result, bool online = true, int64_t timeoutMS = 0);
 
     // Closes and releases any existing DB file.
-    void freeDB();
+    virtual void freeDB();
 
     // Wait for a particular key in a `Status` message to equal a particular value, for up to `timeoutUS` us. Returns
     // true if a match was found, or times out otherwose.
@@ -101,11 +110,12 @@ class BedrockTester {
     void autoAttachDebugger();
 
     string serverName;
+    bool remoteMode;
 
-  protected:
+protected:
     // Returns an SQLite object attached to the same DB file as the bedrock server. Writing to this is dangerous and
     // should not be done!
-    SQLite& getSQLiteDB();
+    virtual SQLite& getSQLiteDB();
 
     // These are the arguments for the bedrock process we'll start for this tester. This is a combination of defaults,
     // automatically assigned arguments (like a randomly generated DB file name) and any args passed into the
@@ -139,4 +149,3 @@ class BedrockTester {
     atomic<uint64_t> _commitCountBase = 0;
     atomic<uint64_t>& _commitCount;
 };
-

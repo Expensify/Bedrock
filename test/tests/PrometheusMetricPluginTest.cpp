@@ -179,10 +179,9 @@ struct PrometheusMetricPluginTest : tpunit::TestFixture {
             string response = scrapePrometheus(prometheusPort);
             ASSERT_TRUE(SStartsWith(response, "HTTP/1.1 200 OK\r\n"));
             ASSERT_TRUE(SContains(response, "Content-Type: text/plain; version=0.0.4; charset=utf-8"));
-            ASSERT_TRUE(SContains(response, "bedrock_syncThreadQueue_enqueue_total 1\n"));
-            ASSERT_TRUE(SContains(response, "bedrock_syncThreadQueue_depth "));
-            ASSERT_TRUE(SContains(response, "bedrock_syncThread_dequeue_total 1\n"));
-            ASSERT_TRUE(SContains(response, "bedrock_syncThread_depth 0\n"));
+            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_enqueue_total "));
+            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_depth "));
+            ASSERT_TRUE(SContains(response, "bedrock_workerQueue_dequeue_total "));
             ASSERT_TRUE(SContains(response, "bedrock_request_duration_seconds_count{command=\"Query\"}"));
             ASSERT_TRUE(SContains(response, "bedrock_request_phase_duration_seconds_count{command=\"Query\",phase=\"process\"}"));
             ASSERT_TRUE(SContains(response, "bedrock_request_phase_executions_total{command=\"Query\",phase=\"process\"}"));

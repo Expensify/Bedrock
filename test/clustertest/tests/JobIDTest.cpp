@@ -1,21 +1,27 @@
+#include <libstuff/JSON/Value.h>
 #include <libstuff/SData.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct JobIDTest : tpunit::TestFixture {
+struct JobIDTest : tpunit::TestFixture
+{
     JobIDTest()
         : tpunit::TestFixture("JobID",
                               BEFORE_CLASS(JobIDTest::setup),
                               AFTER_CLASS(JobIDTest::teardown),
                               TEST(JobIDTest::test)
-                             ) { }
+        )
+    {
+    }
 
     BedrockClusterTester* tester;
 
-    void setup () {
+    void setup()
+    {
         tester = new BedrockClusterTester();
     }
 
-    void teardown () {
+    void teardown()
+    {
         delete tester;
     }
 
@@ -43,8 +49,8 @@ struct JobIDTest : tpunit::TestFixture {
         while (count++ < 50) {
             SData cmd("Status");
             string response = follower.executeWaitVerifyContent(cmd);
-            STable json = SParseJSONObject(response);
-            if (json["isLeader"] == "true") {
+            JSON::Value json = JSON::Value::parse(response);
+            if (json["isLeader"].getBool()) {
                 success = true;
                 break;
             }
@@ -53,7 +59,7 @@ struct JobIDTest : tpunit::TestFixture {
             sleep(1);
         }
 
-        // make sure it actually succeeded.
+        // Make sure it actually succeeded.
         ASSERT_TRUE(success);
 
         // Create a job in the follower
@@ -67,8 +73,8 @@ struct JobIDTest : tpunit::TestFixture {
         while (count++ < 50) {
             SData cmd("Status");
             string response = leader.executeWaitVerifyContent(cmd);
-            STable json = SParseJSONObject(response);
-            if (json["isLeader"] == "true") {
+            JSON::Value json = JSON::Value::parse(response);
+            if (json["isLeader"].getBool()) {
                 success = true;
                 break;
             }
@@ -76,6 +82,9 @@ struct JobIDTest : tpunit::TestFixture {
             // Give it another second...
             sleep(1);
         }
+
+        // Make sure it also succeeded.
+        ASSERT_TRUE(success);
 
         // Create a new job in leader.
         response = leader.executeWaitVerifyContentTable(createCmd);
@@ -86,5 +95,4 @@ struct JobIDTest : tpunit::TestFixture {
         getCmd["numResults"] = 3;
         follower.executeWaitVerifyContentTable(getCmd, "200");
     }
-
 } __JobIDTest;

@@ -1,20 +1,38 @@
 #pragma once
 #include <libstuff/sqlite3.h>
+#include <libstuff/SQliteParameter.h>
 #include <libstuff/SQResult.h>
 #include <libstuff/SPerformanceTimer.h>
 
+#include <optional>
 #include <shared_mutex>
 
+struct sqlite3_qrf_spec;
+
 class SQLite {
-  public:
+public:
+    // Re-export SQliteParameter as SQLite::Parameter so callers can write SQLite::Parameter::text("foo") etc.
+    using Parameter = SQliteParameter;
 
     class timeout_error : public exception {
-      public :
-        timeout_error(const string& e, uint64_t time) : _what(e), _time(time) {};
-        virtual ~timeout_error() {};
-        const char* what() const noexcept { return _what.c_str(); }
-        const uint64_t time() const noexcept { return _time; }
-      private:
+public:
+        timeout_error(const string& e, uint64_t time) : _what(e), _time(time)
+        {
+        };
+        virtual ~timeout_error()
+        {
+        };
+        const char* what() const noexcept
+        {
+            return _what.c_str();
+        }
+
+        const uint64_t time() const noexcept
+        {
+            return _time;
+        }
+
+private:
         string _what;
         uint64_t _time;
     };
@@ -40,10 +58,32 @@ class SQLite {
     // normal `process` phase of a command on leader, but is treated similarly to a commit conflict in replication, and
     // re-runs the command after the other command (the `DELETE`) has finished.
     class constraint_error : public exception {
-      public :
-        constraint_error() {};
-        virtual ~constraint_error() {};
-        const char* what() const noexcept { return "constraint_error"; }
+public:
+        constraint_error(int extendedResultCode = SQLITE_CONSTRAINT, const string& message = "constraint_error")
+            : _extendedResultCode(extendedResultCode), _message(message)
+        {
+        };
+        virtual ~constraint_error()
+        {
+        };
+        const char* what() const noexcept
+        {
+            return "constraint_error";
+        }
+
+        int getExtendedResultCode() const noexcept
+        {
+            return _extendedResultCode;
+        }
+
+        const string& getMessage() const noexcept
+        {
+            return _message;
+        }
+
+private:
+        int _extendedResultCode;
+        string _message;
     };
 
     // Constant to use like a sqlite result code when commits are disabled (see: https://www.sqlite.org/rescode.html)
@@ -55,39 +95,49 @@ class SQLite {
     // minJournalTables: Creates journal tables through the specified number. If `-1` is passed, only `journal` is
     //                   created. If some value larger than -1 is passed, then journals `journal0000 through
     //                   journalNNNN` are created (or left alone if such tables already exist). If -2 or less is
-    //                   passed, no tables are created.
+    //                   passed, no tables are created. Experimental HC-Tree databases never create legacy journals.
     //
     // mmapSizeGB: address space to use for memory-mapped IO, in GB.
     SQLite(const string& filename, int cacheSize, int maxJournalSize, int minJournalTables,
-           int64_t mmapSizeGB = 0, bool hctree = false, const string& checkpointMode = "PASSIVE");
+           int64_t mmapSizeGB = 0, bool hctree = false, const string& checkpointMode = "PASSIVE",
+           vector<function<void()>> afterCommitCallbacks = {});
 
-    // This constructor is not exactly a copy constructor. It creates an other SQLite object based on the first except
-    // with a *different* journal table. This avoids a lot of locking around creating structures that we know already
-    // exist because we already have a SQLite object for this file.
+    // Opens a separate connection to the same database, sharing commit metadata and journal configuration.
     SQLite(const SQLite& from);
-    ~SQLite();
+    virtual ~SQLite();
 
     // Returns the canonicalized filename for this database
-    const string& getFilename() { return _filename; }
+    const string& getFilename()
+    {
+        return _filename;
+    }
 
     sqlite3* getDBHandle();
 
     // Performs a read-only query (eg, SELECT). This can be done inside or outside a transaction. Returns true on
-    // success, and fills the 'result' with the result of the query.
-    bool read(const string& query, SQResult& result, bool skipInfoWarn = false) const;
+    // success, and fills the 'result' with the result of the query. Fails without running anything past the first
+    // statement that could modify the database, or that controls transactions (BEGIN, COMMIT, SAVEPOINT, ATTACH, etc).
+    virtual bool read(const string& query, SQResult& result, bool skipInfoWarn = false) const;
+    virtual bool read(const string& query, const map<string, Parameter>& params, SQResult& result, bool skipInfoWarn = false) const;
 
     // Performs a read-only query (eg, SELECT) that returns a single value.
-    string read(const string& query) const;
+    virtual string read(const string& query) const;
+    virtual string read(const string& query, const map<string, Parameter>& params) const;
+
+    // Performs a read-only query (eg, SELECT) that uses a query result formatter to format the response.
+    virtual int read(const string& query, sqlite3_qrf_spec* spec) const;
+    virtual int read(const string& query, const map<string, Parameter>& params, sqlite3_qrf_spec* spec) const;
 
     // Types of transactions that we can begin.
-    enum class TRANSACTION_TYPE {
+    enum class TRANSACTION_TYPE
+    {
         SHARED,
         EXCLUSIVE
     };
 
     // Begins a new transaction. Returns true on success. If type is EXCLUSIVE, locks the commit mutex to guarantee
     // that this transaction cannot conflict with any others.
-    bool beginTransaction(TRANSACTION_TYPE type = TRANSACTION_TYPE::SHARED);
+    bool beginTransaction(TRANSACTION_TYPE type = TRANSACTION_TYPE::SHARED, bool beginOnly = false);
 
     // Verifies a table exists and has a particular definition. If the database is left with the right schema, it
     // returns true. If it had to create a new table (ie, the table was missing), it also sets created to true. If the
@@ -105,25 +155,42 @@ class SQLite {
     // Performs a read/write query (eg, INSERT, UPDATE, DELETE). This is added to the current transaction's query list.
     // Returns true on success.
     // If we're in noop-update mode, this call alerts and performs no write, but returns as if it had completed.
-    bool write(const string& query);
+    virtual bool write(const string& query);
+    virtual bool write(const string& query, const map<string, Parameter>& params);
 
     // Performs a read/write query
     // Designed for use with queries that include a RETURNING clause
-    bool write(const string& query, SQResult& result);
+    virtual bool write(const string& query, SQResult& result);
+    virtual bool write(const string& query, const map<string, Parameter>& params, SQResult& result);
 
     // This is the same as `write` except it runs successfully without any warnings or errors in noop-update mode.
     // It's intended to be used for `mockRequest` enabled commands, such that we only run a version of them that's
     // known to be repeatable. What counts as repeatable is up to the individual command.
-    bool writeIdempotent(const string& query);
+    virtual bool writeIdempotent(const string& query);
+    virtual bool writeIdempotent(const string& query, const map<string, Parameter>& params);
 
     // Executes a write query and retrieves the result.
     // Designed for use with queries that include a RETURNING clause
-    bool writeIdempotent(const string& query, SQResult& result);
+    virtual bool writeIdempotent(const string& query, SQResult& result);
+    virtual bool writeIdempotent(const string& query, const map<string, Parameter>& params, SQResult& result);
 
     // This runs a query completely unchanged, always adding it to the uncommitted query, such that it will be recorded
     // in the journal even if it had no effect on the database. This lets replicated or synchronized queries be added
     // to the journal *even if they have no effect* on the rest of the database.
     bool writeUnmodified(const string& query);
+    bool writeUnmodified(const string& query, const map<string, Parameter>& params);
+
+    // Writes done with this are not added to the journal nor replicated. The intended use of this is for
+    // truncating old journal entries. This function will not call runAfterCommit callbacks.
+    bool writeLocalUnreplicated(const string& query);
+
+    // Deletes up to `batchSize` rows from one journal table, keeping the newest `-maxJournalSize` commits.
+    // If `journalTableIndex` exceeds the number of trimmable tables, the table trimmed will be `journalTableIndex` modulo the number of relevant tables.
+    // A `batchSize` of zero deletes nothing. Returns false if the delete did not commit, which happens when another commit conflicts.
+    bool trimJournalTable(size_t journalTableIndex, int64_t batchSize);
+
+    // The number of active journal tables to trim. Empty legacy tables are retired in experimental HC-Tree mode.
+    size_t getJournalTableCount() const;
 
     // Enable or disable update-noop mode.
     void setUpdateNoopMode(bool enabled);
@@ -131,11 +198,32 @@ class SQLite {
 
     const set<string>& getTablesUsed() const;
 
-    // Prepare to commit or rollback the transaction. This also inserts the current uncommitted query into the
-    // journal; no additional writes are allowed until the next transaction has begun.
-    // The transactionID and transactionHash, if passed, will be updated with the values prepared for this transaction.
-    // Note that if this transaction fails to commit, these will not ultimately be accurate.
-    bool prepare(uint64_t* transactionID = nullptr, string* transactionHash = nullptr);
+    using CommitID = uint64_t;
+    using HCTJournalSnapshotID = uint64_t;
+
+    struct ReplicationInfo
+    {
+        CommitID commitID;
+        HCTJournalSnapshotID hctJournalSnapshotID;
+    };
+
+    struct CommittedTransaction
+    {
+        string query;
+        string hash;
+        HCTJournalSnapshotID snapshot;
+    };
+    using CommittedTransactions = map<CommitID, CommittedTransaction>;
+
+    // Finalizes the payload, inserting it here when using a legacy journal. No additional writes are allowed.
+    // A native HC-Tree leader returns transactionID zero here; commit() supplies the CID allocated by SQLite.
+    // The commitLockTimeout, if passed, will limit the time we wait for the lock. If not, we'll use 24 hours, which
+    // is effectively no timeout.
+    // Local transactions generate a new GUID. Replication supplies the received GUID (32 hex characters), or an
+    // explicit empty string for a blank journal entry (which must also have an empty query).
+    // Replication callers must compare the prepared hash with the received hash before committing.
+    // Followers use the CID supplied in the replication message.
+    bool prepare(uint64_t* transactionID = nullptr, string* transactionHash = nullptr, chrono::microseconds commitLockTimeout = chrono::hours(24), atomic<bool>* abortPtr = nullptr, const optional<string>& replicationGUID = nullopt, const optional<ReplicationInfo>& replication = nullopt);
 
     // This enables or disables automatic re-writing. This feature is to support mocked requests and load testing. This
     // overloads set_authorizer to allow a plugin to deny certain queries from running (currently based only on the
@@ -179,64 +267,111 @@ class SQLite {
     // Commits the current transaction to disk. Returns an sqlite3 result code.
     // preCheckpointCallback is an optional callback that will be called before the checkpoint code runs, after the commit has completed. Note that if the commit fails, this is not called.
     // The main purpose of this is to allow replications in SQLiteNode to notify other waiting threads that the commit has finished even before the checkpoint is done.
-    int commit(const string& description = "UNSPECIFIED", function<void()>* preCheckpointCallback = nullptr);
+    int commit(const string& description = "UNSPECIFIED", const string& commandName = "", function<void()>* preCheckpointCallback = nullptr);
+
+    // journalCommitID is the actual journal ID, or zero if no entry was recorded. A failed HC-Tree leader commit can
+    // still record a blank entry; a successful read-only leader commit can finish without recording an entry.
+    int commit(uint64_t& journalCommitID, const string& description = "UNSPECIFIED", const string& commandName = "", function<void()>* preCheckpointCallback = nullptr);
 
     // Cancels the current transaction and rolls it back.
-    void rollback();
+    void rollback(const string& commandName = "");
 
     // Returns the total number of changes on this database
-    int getChangeCount() { return sqlite3_total_changes(_db); }
+    int getChangeCount()
+    {
+        return sqlite3_total_changes(_db);
+    }
 
     // Returns the timing of the last command
-    uint64_t getLastTransactionTiming(uint64_t& begin, uint64_t& read, uint64_t& write, uint64_t& prepare,
-                                      uint64_t& commit, uint64_t& rollback);
+    void logLastTransactionTiming(const string& message, const string& commandName = "");
+
+    // Time this thread has spent waiting to acquire the commit lock since the last reset. The thread that waits is
+    // always the thread running the command, so callers can attribute the wait without passing it through every call.
+    static uint64_t getCommitLockWait();
+    static void resetCommitLockWait();
 
     TRANSACTION_TYPE getLastTransactionType();
 
     // Returns the number of changes that were performed in the last query.
     size_t getLastWriteChangeCount();
 
-    // Returns the current value of commitCount, which should be the highest ID of a commit in any handle to the
-    // database.
+    // Returns the highest contiguous committed ID shared by all handles to the database.
     uint64_t getCommitCount() const;
 
     // Returns the number of WAL frames that are currently waiting to be checkpointed.
     uint64_t getOutstandingFramesToCheckpoint() const;
 
-    // Returns the current state of the database, as a SHA1 hash of all queries committed.
+    struct CommitState
+    {
+        // Highest contiguous committed journal ID, including blank entries. Zero if there are no commits.
+        uint64_t commitCount;
+
+        // ID of the latest nonblank journal entry. Zero if there are no nonblank commits.
+        uint64_t hashCommitID;
+
+        // Hash of the entry at hashCommitID. Empty when hashCommitID is zero.
+        string hash;
+    };
+
+    // Atomically returns the current CommitState.
+    CommitState getCommitState() const;
+
+    // Returns the latest nonblank commit's GUID:SHA1.
     string getCommittedHash();
 
     // Returns what the new state will be of the database if the current transaction is committed.
-    string getUncommittedHash() { return _uncommittedHash; }
+    string getUncommittedHash()
+    {
+        return _uncommittedHash;
+    }
 
     // Returns a concatenated string containing all the 'write' queries executed within the current, uncommitted
-    // transaction.
-    string getUncommittedQuery() { return _uncommittedQuery; }
+    // transaction. Before prepare() runs this is the raw SQL; after prepare() runs it holds the same bytes that were
+    // written to the journal — a zstd frame when journalZstdDictionaryID is non-zero, or the raw SQL otherwise. The
+    // post-prepare form is what gets shipped to followers in TRANSACTION.
+    string getUncommittedQuery()
+    {
+        return _uncommittedQuery;
+    }
 
     // Gets the ROWID of the last insertion (for auto-increment indexes)
     int64_t getLastInsertRowID();
 
     // Gets any error message associated with the previous query
-    string getLastError() { return sqlite3_errmsg(_db); }
+    string getLastError()
+    {
+        return sqlite3_errmsg(_db);
+    }
 
     // Returns the most recent error string from sqlite.
     const string getMostRecentSQLiteErrorLog() const;
 
     // Returns true if we're inside an uncommitted transaction.
-    bool insideTransaction() const { return _insideTransaction; }
+    bool insideTransaction() const
+    {
+        return _insideTransaction;
+    }
 
-    // Looks up the exact SQL of a paricular commit to the database, as well as gets the SHA1 hash of the database
-    // immediately following tha commit.
-    bool getCommit(uint64_t index, string& query, string& hash);
+    bool isPrepared() const
+    {
+        return _prepared;
+    }
 
-    // A static version of the above that can be used in initializers.
-    static bool getCommit(sqlite3* db, const vector<string>& journalNames, uint64_t index, string& query, string& hash);
+    // Get the SQL and/or hash of a particular commit to the DB.
+    // Returns true on success, false on error or if the commit is not found.
+    bool getCommit(uint64_t index, string* query = nullptr, string* hash = nullptr);
 
-    // Looks up a range of commits.
-    int getCommits(uint64_t fromIndex, uint64_t toIndex, SQResult& result, uint64_t timeoutLimitUS = 0);
+    // Finds the latest nonblank entry at or before index. Returns ID 0 and an empty hash if none is retained.
+    void getLastNonBlankCommit(uint64_t index, uint64_t& commitID, string& hash);
+
+    // Looks up a range of commits. Returns raw query data which may be compressed.
+    int getCompressedCommits(uint64_t fromIndex, uint64_t toIndex, SQResult& result, uint64_t timeoutLimitUS = 0);
 
     // Set a time limit for this transaction, in US from the current time.
     void setTimeout(uint64_t timeLimitUS);
+
+    // Overload of function above to accept microseconds directly.
+    void setTimeout(chrono::microseconds timeLimit);
 
     // Reset all timeout information to 0, to be ready for the next operation.
     void clearTimeout();
@@ -249,10 +384,8 @@ class SQLite {
     void setAbortRef(atomic<bool>& abortVar);
     void clearAbortRef();
 
-    // This atomically removes and returns committed transactions from our internal list. SQLiteNode can call this, and
-    // it will return a map of transaction IDs to tuples of (query, hash, dbCountAtTransactionStart), so that those
-    // transactions can be replicated out to peers.
-    map<uint64_t, tuple<string,string, uint64_t>> popCommittedTransactions();
+    // Removes transactions ready to broadcast. The query bytes are already prepared for the wire.
+    CommittedTransactions popCommittedTransactions();
 
     // The whitelist is either nullptr, in which case the feature is disabled, or it's a map of table names to sets of
     // column names that are allowed for reading. Using whitelist at all put the database handle into a more
@@ -260,13 +393,23 @@ class SQLite {
     // in the case that a specific table/column are not being directly requested.
     map<string, set<string>>* whitelist = nullptr;
 
+    // Sets an evaluator to allow or deny queries at runtime. Clears the query cache when called.
+    void setAuthorizer(function<bool(int action_code, const char* detail1, const char* detail2, const char* detail3, const char* detail4)> auth);
+
     // Enable/disable SQL statement tracing.
     static atomic<bool> enableTrace;
 
-    // public read-only accessor for _dbCountAtStart.
-    uint64_t getDBCountAtStart() const;
+    // The zstd dictionary ID to use when compressing journal entries. 0 means no compression.
+    static atomic<int64_t> journalZstdDictionaryID;
 
-    int64_t getLastConflictPage() const;
+    // This is set only once at startup to enable experimental HC-Tree behavior on HC-Tree databases.
+    static atomic<bool> hctreeExperimentalMode;
+    static atomic<bool> parallelCommits;
+
+    bool isExperimentalHCTree() const;
+    bool useParallelLeaderCommits() const;
+
+    int64_t getLastConflictIdentifier() const;
 
     string getLastConflictLocation() const;
 
@@ -293,47 +436,68 @@ class SQLite {
     void exclusiveLockDB();
     void exclusiveUnlockDB();
 
-  private:
+    // Called with exclusiveLockDB held when changing cluster roles.
+    void setHCTreeFollowerMode(bool following);
+    void prepareHCTreeLeadership();
+
+    // Discard any journal entries past the contiguous block. If a follower falls out of the cluster with gaps in the journal,
+    // this removes everything after the first gap (also applies if we unexpectedly stop leading).
+    void rollbackHCTreeJournal();
+
+private:
+    friend class SQLitePool;
+
     // This structure contains all of the data that's shared between a set of SQLite objects that share the same
     // underlying database file.
     class SharedData {
-      public:
+public:
         // Constructor.
         SharedData();
 
         // Enable or disable commits for the DB.
         void setCommitEnabled(bool enable);
 
-        // Update the shared state of the DB to include the newest commit with the newest hash. This needs to be done
-        // after completing a commit and before releasing the commit lock.
-        void incrementCommit(const string& commitHash);
+        // Initialize all commit metadata from the journal under _internalStateMutex.
+        void initializeCommitState(const CommitState& state);
 
-        // This removes and returns all committed transactions.
-        map<uint64_t, tuple<string, string, uint64_t>> popCommittedTransactions();
+        void recordLocalCommit(CommitID id, CommittedTransaction transaction);
 
-        // This is the last committed hash by *any* thread for this file.
-        atomic<string> lastCommittedHash;
+        // Remember completed replication IDs and publish only the contiguous prefix and its nonblank hash.
+        void recordReplicationCommit(uint64_t commitID, const string& commitHash);
 
-        // An identifier used to choose the next journal table to use with this set of DB handles. Only used to
-        // initialize new objects.
+        // When rolling back non-contiguous journal entries (as with rollbackHCTreeJournal), we also want to remove
+        // pending journal entries that we will not apply.
+        void discardOutOfOrderCommits();
+
+        CommitState getCommitState() const;
+
+        CommittedTransactions popCommittedTransactions();
+
+        // Identity of the latest nonblank commit, protected by _internalStateMutex.
+        string lastCommittedHash;
+        uint64_t hashCommitID = 0;
+
+        // Round-robin journal selection for transactions across all handles.
         atomic<int64_t> nextJournalCount;
 
-        // When `SQLite::prepare` is called, we need to save a set of info that will be broadcast to peers when the
-        // transaction is ultimately committed. This should be cleared out if the transaction is rolled back.
-        void prepareTransactionInfo(uint64_t commitID, const string& query, const string& hash, uint64_t dbCountAtTransactionStart);
-
-        // When a transaction that was prepared is committed, we move the data from the prepared list to the committed
-        // list.
-        void commitTransactionInfo(uint64_t commitID);
-
-        // The current commit count, loaded at initialization from the highest commit ID in the DB, and then accessed
-        // though this atomic integer. getCommitCount() returns the value of this variable.
+        // Highest contiguous committed ID, loaded from the journal at initialization. Note that any discontiguous commits
+        // in the journal at startup may get dropped.
         atomic<uint64_t> commitCount;
 
-        // Mutex to serialize commits to this DB. This should be locked anytime a thread needs to commit to the DB, or
-        // needs to prevent other threads from committing to the DB (such as to guarantee there are no commit conflicts
-        // during a transaction).
-        recursive_timed_mutex commitLock;
+        // With parallel leader commits enabled, every committer takes admission exclusively before acquiring commitLock, then releases admission.
+        // This means that when all transactions trying to commit are parallel transactions, they all serialize "getting in line" (note: despite
+        // the analogy, there is not a strict order in which a pool of parallel transactions will finally write) to commit one at a time through this
+        // mutex, but once they have gotten through that gate, they can all proceed in parallel.
+        // However, for exclusive transactions, what happens here is that this blocks other shared transactions from getting in line until the
+        // exclusive transaction has its unique lock on commitLock.
+        // This prevents exclusive transactions from never being able to run in the event that there is a steady stream of shared locks that keep
+        // getting acquired by various parallel transactions. Without this extra lock, if the number of parallel transactions never drops to 0,
+        // then the exclusive transaction could be blocked indefinitely until it times out.
+        timed_mutex leaderCommitAdmission;
+
+        // Blocking writers take this exclusively before BEGIN. Ordinary writers take it at prepare:
+        // shared for parallel leader commits, exclusively for serial commits. Parallel follower replay skips it.
+        shared_timed_mutex commitLock;
 
         // If set to false, this prevents any thread from being able to commit to the DB.
         atomic<bool> _commitEnabled;
@@ -354,28 +518,55 @@ class SQLite {
         // is not reset at the end of each checkpoint. This way the graph that relies on this value won't dip to 0
         atomic<size_t> knownOutstandingFramesToCheckpoint = 0;
 
-        // This can be locked in exclusive mode to prevent all writes. This exists to support the `BlockWrites` command.
+        // BlockWrites and role changes close writer admission while active transactions finish.
         shared_mutex writeLock;
 
-      private:
-        // The data required to replicate transactions, in two lists, depending on whether this has only been prepared
-        // or if it's been committed.
-        map<uint64_t, tuple<string, string, uint64_t>> _preparedTransactions;
-        map<uint64_t, tuple<string, string, uint64_t>> _committedTransactions;
+        // Count transactions that may still write after releasing writeLock.
+        atomic<uint64_t> openWriteTransactionCount{0};
+        atomic<bool> hctreeFollowerMode{true};
 
-        // This mutex is locked when we need to change the state of the _shareData object. It is shared between a
+        // These are set just after initialization of the DB and are used for deciding which journal tables we will need
+        // to read from/trim from as newer hct_journal DBs expire old entries from the journal.
+        uint64_t legacyMaxID = 0;
+        uint64_t hctMinID = 0;
+
+        // Physical table indexes eligible for trimming. Never used to exclude tables from older read snapshots.
+        mutex journalTrimMutex;
+        vector<size_t> journalTrimTables;
+
+private:
+        CommittedTransactions _committedTransactions;
+        template<typename Iterator, typename GetHash>
+        Iterator advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash);
+
+        // Map of commit ID to hash for non-contiguous commits passed the commitCount that are waiting on earlier commits to arrive.
+        // Commits are automatically removed from the beginning when they become part of the contiguous journal.
+        map<uint64_t, string> _outOfOrderCommits;
+
+        // This mutex is locked when we need to change the state of the _sharedData object. It is shared between a
         // variety of operations (i.e., updating _committedTransactions, etc).
-        recursive_mutex _internalStateMutex;
+        mutable mutex _internalStateMutex;
     };
+
+    struct SharedDataLookupMap;
+    static SharedDataLookupMap& getSharedDataLookupMap();
+
+    // Remove the cached state only after all connections to this database have been destroyed.
+    static void clearSharedData(const string& filename);
 
     // Initializers to support RAII-style allocation in constructors.
     static string initializeFilename(const string& filename);
-    static SharedData& initializeSharedData(sqlite3* db, const string& filename, const vector<string>& journalNames, bool hctree);
     static bool validateDBFormat(const string& filename, bool hctree);
     static sqlite3* initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree);
-    static vector<string> initializeJournal(sqlite3* db, int minJournalTables);
+    static vector<string> initializeJournal(sqlite3* db, int minJournalTables, bool hctree);
+    static void initializeHCTreeJournal(sqlite3* db, const vector<string>& journalNames);
     void commonConstructorInitialization(bool hctree = false);
     static int getCheckpointModeFromString(const string& checkpointModeString);
+
+    // This is also an initializer to support RAII-style allocation in the constructor but is pulled out separately as
+    // it's not static and depends on several other members being initialized before it.
+    SharedData& initializeSharedData();
+    uint64_t getLegacyCommitCount() const;
 
     // The filename of this DB, canonicalized to its full path on disk.
     const string _filename;
@@ -388,13 +579,13 @@ class SQLite {
     // The underlying sqlite3 DB handle.
     sqlite3* _db;
 
-    // Names of ALL journal tables for this database.
+    // Names of the legacy journal tables for this database. May be empty for experimental HC-Tree databases.
     const vector<string> _journalNames;
 
     // Pointer to our SharedData object, which is shared between all SQLite DB objects for the same file.
     SharedData& _sharedData;
 
-    // The name of the journal table that this particular DB handle with write to.
+    // The journal table selected for the current transaction.
     string _journalName;
 
     // Stored whenever we begin a transaction to allow stopping and restarting with the same transaction type.
@@ -403,18 +594,19 @@ class SQLite {
     // True when we have a transaction in progress.
     bool _insideTransaction = false;
 
+    bool _isWriteTransaction = false;
+
+    // A blank journal entry is prepared even though both its query and hash are empty.
+    bool _prepared = false;
+
+    optional<ReplicationInfo> _replicationInfo;
+
     // The new query and new hash to add to the journal for a transaction that's nearing completion, before we commit
-    // it.
+    // it. During query execution _uncommittedQuery is the raw concatenated SQL; prepare() replaces it in place with
+    // the same bytes that are written to the journal — a zstd frame when journalZstdDictionaryID is non-zero,
+    // otherwise unchanged. This single representation is then both stored on disk and shipped to followers.
     string _uncommittedQuery;
     string _uncommittedHash;
-
-    // Returns the name of a journal table based on it's index.
-    static string getJournalTableName(vector<string>& journalNames, int64_t journalTableID, bool create = false);
-
-    // The latest transaction ID at the start of the current transaction (note: it is allowed for this to be *higher*
-    // than the state inside the transaction, if another thread committed to the DB while we were in
-    // `beginTransaction`).
-    uint64_t _dbCountAtStart = 0;
 
     // Timing information.
     mutable uint64_t _beginElapsed = 0;
@@ -423,47 +615,42 @@ class SQLite {
     uint64_t _prepareElapsed = 0;
     uint64_t _commitElapsed = 0;
     uint64_t _rollbackElapsed = 0;
+    uint64_t _commitLockElapsed = 0;
+    uint64_t _totalTransactionElapsed = 0;
 
-    // We keep track of whether we've locked the global mutex so that we know whether or not we need to unlock it when
-    // we call `rollback`. Note that this indicates whether this object has locked the mutex, not whether the mutex is
-    // locked (i.e., this is `false` if some other DB object has locked the mutex).
-    bool _mutexLocked = false;
+    SPerformanceTimer _transactionTimer;
+
+    shared_lock<shared_timed_mutex> _sharedCommitLock{_sharedData.commitLock, defer_lock};
+    unique_lock<shared_timed_mutex> _exclusiveCommitLock{_sharedData.commitLock, defer_lock};
+    chrono::steady_clock::time_point _sharedCommitLockStart;
+    bool isNativeLeader() const;
+    bool lockCommit(TRANSACTION_TYPE type, optional<chrono::microseconds> lockTimeout, atomic<bool>* abortPtr = nullptr);
 
     atomic<int64_t> _lastConflictPage = 0;
     atomic<string> _lastConflictLocation;
-    static thread_local int64_t _conflictPage;
+    static thread_local int64_t _conflictIdentifier;
     static thread_local string _conflictLocation;
+    static thread_local uint64_t _commitLockWait;
 
-    bool _writeIdempotent(const string& query, SQResult& result, bool alwaysKeepQueries = false);
+    bool _writeIdempotent(const string& query, const map<string, Parameter>& params, SQResult& result, bool alwaysKeepQueries = false);
+    void beginWriteTransaction();
+    void finishWriteTransaction();
 
-    // Constructs a UNION query from a list of 'query parts' over each of our journal tables.
-    // Fore each table, queryParts will be joined with that table's name as a separator. I.e., if you have a tables
-    // named 'journal', 'journal00, and 'journal01', and queryParts of {"SELECT * FROM", "WHERE id > 1"}, we'll create
-    // the following subqueries from query parts:
-    //
-    // "SELECT * FROM journal WHERE id > 1"
-    // "SELECT * FROM journal00 WHERE id > 1"
-    // "SELECT * FROM journal01 WHERE id > 1"
-    //
-    // And then we'll join then using UNION into:
-    // "SELECT * FROM journal WHERE id > 1
-    //  UNION
-    //  SELECT * FROM journal00 WHERE id > 1
-    //  UNION
-    //  SELECT * FROM journal01 WHERE id > 1;"
-    //
-    //  Note that this wont work if you have a query like "SELECT * FROM journal", with no trailing WHERE clause, as we
-    //  only insert the table name *between* adjacent entries in queryParts. We provide the 'append' flag to get around
-    //  this limitation.
-    string _getJournalQuery(const list<string>& queryParts, bool append = false);
-
-    // Static version for initializers.
+    // Builds a UNION across legacy journals, inserting each table name between query parts.
+    // Set append when the table name belongs at the end, e.g. {"SELECT MAX(id) FROM"}.
     static string _getJournalQuery(const vector<string>& journalNames, const list<string>& queryParts, bool append = false);
+    static string _getHCTreeJournalQuery();
+    string _getJournalEntriesQuery(uint64_t fromIndex, uint64_t toIndex) const;
+    string _getLastNonBlankQuery(uint64_t index, bool legacy, bool hct) const;
+    void retireLegacyJournal(size_t journalTableIndex);
 
     // Callback function that we'll register for authorizing queries in sqlite.
     static int _sqliteAuthorizerCallback(void*, int, const char*, const char*, const char*, const char*);
 
     // The following variables maintain the state required around automatically re-writing queries.
+
+    // Evaluator to allow or deny queries at runtime.
+    function<bool(int action_code, const char* detail1, const char* detail2, const char* detail3, const char* detail4)> _authorizer;
 
     // If true, we'll attempt query re-writing.
     bool _enableRewrite = false;
@@ -504,6 +691,13 @@ class SQLite {
     // We check them all together because we need to make sure we atomically pick a single one to handle.
     void _checkInterruptErrors(const string& error) const;
 
+    // Callbacks to run after each successful commit. Set at construction and copied to every handle derived from
+    // this one, so they need no locking.
+    const vector<function<void()>> _afterCommitCallbacks;
+
+    // Runs every after-commit callback. Called with no locks held.
+    void runAfterCommitCallbacks() noexcept;
+
     // Called internally by _sqliteAuthorizerCallback to authorize columns for a query.
     //
     // PRO-TIP: you can play with the authorizer using the `sqlite3` CLI tool, by running `.auth ON` then running
@@ -515,14 +709,6 @@ class SQLite {
     // by one. That is, the first paramter passed to the callback funciton is actually the integer action code, not the
     // second.
     int _authorize(int actionCode, const char* detail1, const char* detail2, const char* detail3, const char* detail4);
-
-    // It's possible for certain transactions (namely, timing out a write operation, see here:
-    // https://sqlite.org/c3ref/interrupt.html) to cause a transaction to be automatically rolled back. If this
-    // happens, we store a flag internally indicating that we don't need to perform the rollback ourselves. Then when
-    // `rollback` is called, we don't double-rollback, generating an error. This allows the externally visible SQLite
-    // API to be consistent and not have to handle this special case. Consumers can just always call `rollback` after a
-    // failed query, regardless of whether or not it was already rolled back internally.
-    mutable bool _autoRolledBack = false;
 
     bool _noopUpdateMode = false;
 
@@ -557,6 +743,13 @@ class SQLite {
     // Set to true inside of a write query.
     bool _currentlyWriting{false};
 
+    // Set to true inside of a read query, so the authorizer can deny the transaction-control statements that
+    // sqlite3_stmt_readonly() still reports as read-only.
+    mutable bool _currentlyReading{false};
+
     // One of 0|1|2|3 (a.k.a. PASSIVE|FULL|RESTART|TRUNCATE), which is the value to be passed to sqlite3_wal_checkpoint_v2.
     int _checkpointMode;
+
+    // Difference in page count from the start to the end of the transaction. Only counted on HC-Tree databases.
+    int64_t _pageCountDifference = 0;
 };

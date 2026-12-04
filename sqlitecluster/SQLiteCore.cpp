@@ -3,51 +3,70 @@
 #include "SQLiteCore.h"
 #include "SQLite.h"
 #include "SQLiteNode.h"
+#include "libstuff/sqlite3.h"
 
 SQLiteCore::SQLiteCore(SQLite& db) : _db(db)
-{ }
+{
+}
 
-bool SQLiteCore::commit(const SQLiteNode& node, uint64_t& commitID, string& transactionHash, bool needsPluginNotification,
-                        void (*notificationHandler)(SQLite& _db, int64_t tableID), bool* conflict) noexcept {
-
+SQLiteCore::COMMIT_RESULT SQLiteCore::commit(const SQLiteNode& node, uint64_t& commitID, string& transactionHash,
+                                             const string& commandName, bool needsPluginNotification,
+                                             void (*notificationHandler)(SQLite& _db, int64_t tableID),
+                                             chrono::microseconds commitLockTimeout, atomic<bool>* abortPtr,
+                                             bool* conflict) noexcept
+{
+    if (conflict) {
+        *conflict = false;
+    }
     // This handler only needs to exist in prepare so we scope it here to automatically unset
     // the handler function once we are done with prepare.
     {
         AutoScopeOnPrepare onPrepare(needsPluginNotification, _db, notificationHandler);
-        // This should always succeed.
-        SASSERT(_db.prepare(&commitID, &transactionHash));
+
+        // This will fail only if we can't acquire the commit lock respecting the command timeout, or the command is aborted while waiting for it.
+        // `prepare` gives up on an abort before it reports a timeout, so an unset abort flag means the lock wait ran out.
+        if (!_db.prepare(&commitID, &transactionHash, commitLockTimeout, abortPtr)) {
+            _db.rollback(commandName);
+            return abortPtr && abortPtr->load() ? COMMIT_RESULT::CONFLICT : COMMIT_RESULT::TIMEOUT;
+        }
     }
 
     // Check for any state other than leading and refuse.
     if (node.getState() != SQLiteNodeState::LEADING) {
         SINFO("No longer leading, rolling back.");
-        _db.rollback();
-        return false;
-    }
-
-    // If there's nothing to commit, we won't bother, but warn, as we should have noticed this already.
-    if (_db.getUncommittedHash().empty()) {
-        SWARN("Commit called with nothing to commit.");
-        return true;
+        _db.rollback(commandName);
+        return COMMIT_RESULT::CONFLICT;
     }
 
     // Perform the actual commit, rollback if it fails.
-    int errorCode = _db.commit(SQLiteNode::stateName(node.getState()));
-    if (errorCode == SQLITE_BUSY_SNAPSHOT) {
-        if (conflict) {
-            *conflict = true;
+    int errorCode = _db.commit(commitID, SQLiteNode::stateName(node.getState()), commandName);
+    if (errorCode) {
+        if (errorCode == SQLITE_BUSY_SNAPSHOT) {
+            if (conflict) {
+                *conflict = true;
+            }
+            // No extra logging needed for expected case.
+        } else if (errorCode == SQLite::COMMIT_DISABLED) {
+            SINFO("Commits currently disabled, rolling back.");
+        } else {
+            SWARN("Unexpected commit error: " << errorCode << ", rolling back.");
         }
-        _db.rollback();
-        return false;
-    } else if (errorCode == SQLite::COMMIT_DISABLED) {
-        SINFO("Commits currently disabled, rolling back.");
-        _db.rollback();
-        return false;
+        _db.rollback(commandName);
+        if (commitID) {
+            // A failed HC-Tree leader commit can still allocate a CID and write
+            // an empty journal entry, which the followers must receive.
+            node.notifyCommit();
+        }
+        return COMMIT_RESULT::CONFLICT;
     }
 
-    return true;
+    if (!commitID) {
+        transactionHash.clear();
+    }
+    return COMMIT_RESULT::OK;
 }
 
-void SQLiteCore::rollback() {
-    _db.rollback();
+void SQLiteCore::rollback(const string& commandName)
+{
+    _db.rollback(commandName);
 }

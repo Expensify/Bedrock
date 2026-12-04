@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <test/lib/tpunit++.hpp>
+#include <test/lib/ConsoleOutputWriter.h>
 #include <libstuff/libstuff.h>
 #include "BenchmarkBase.h"
 
@@ -21,14 +22,18 @@ const string BOLD = "\033[1m";
 
 const double SIGNIFICANT_CHANGE_THRESHOLD = 5.0;
 
-bool runBenchmarks(const set<string>& include, const set<string>& exclude) {
+bool runBenchmarks(const set<string>& include, const set<string>& exclude, tpunit::OutputWriter& writer)
+{
     g_benchmarkResults.clear();
-    int result = tpunit::Tests::run(include, exclude, {}, {}, 1);
+    auto initThread = []() {
+    };
+    int result = tpunit::Tests::run(include, exclude, {}, {}, 1, initThread, &tpunit::_TestFixture::sorter, &writer);
     return result == 0;
 }
 
 void printComparison(const map<string, BenchmarkResult>& baseline,
-                     const map<string, BenchmarkResult>& current) {
+                     const map<string, BenchmarkResult>& current)
+{
     cout << "\n" << BOLD << "=== Benchmark Comparison Report ===" << RESET << "\n\n";
 
     // Find the longest benchmark name for formatting
@@ -40,10 +45,10 @@ void printComparison(const map<string, BenchmarkResult>& baseline,
 
     // Print header
     cout << left << setw(maxNameLen + 2) << "Benchmark"
-         << right << setw(15) << "Baseline MB/s"
-         << setw(15) << "Current MB/s"
-         << setw(12) << "Change %"
-         << setw(15) << "Status" << "\n";
+    << right << setw(15) << "Baseline MB/s"
+    << setw(15) << "Current MB/s"
+    << setw(12) << "Change %"
+    << setw(15) << "Status" << "\n";
     cout << string(maxNameLen + 57, '-') << "\n";
 
     // Compare results
@@ -52,14 +57,14 @@ void printComparison(const map<string, BenchmarkResult>& baseline,
         if (it == baseline.end()) {
             // New benchmark
             cout << left << setw(maxNameLen + 2) << name
-                 << right << setw(15) << "N/A"
-                 << setw(15) << fixed << setprecision(2) << currentResult.throughputMBps
-                 << setw(12) << "NEW"
-                 << setw(15) << "✨ NEW" << "\n";
+            << right << setw(15) << "N/A"
+            << setw(15) << fixed << setprecision(2) << currentResult.throughputMBps
+            << setw(12) << "NEW"
+            << setw(15) << "✨ NEW" << "\n";
         } else {
             const auto& baselineResult = it->second;
-            double changePercent = ((currentResult.throughputMBps - baselineResult.throughputMBps) 
-                                   / baselineResult.throughputMBps) * 100.0;
+            double changePercent = ((currentResult.throughputMBps - baselineResult.throughputMBps)
+                / baselineResult.throughputMBps) * 100.0;
 
             // Use colors for significant changes (>5% difference)
             string color = "";
@@ -75,10 +80,10 @@ void printComparison(const map<string, BenchmarkResult>& baseline,
             }
 
             cout << left << setw(maxNameLen + 2) << name
-                 << right << setw(15) << fixed << setprecision(2) << baselineResult.throughputMBps
-                 << setw(15) << currentResult.throughputMBps
-                 << color << setw(12) << showpos << setprecision(1) << changePercent << "%" << RESET
-                 << noshowpos << setw(15) << status << "\n";
+            << right << setw(15) << fixed << setprecision(2) << baselineResult.throughputMBps
+            << setw(15) << currentResult.throughputMBps
+            << color << setw(12) << showpos << setprecision(1) << changePercent << "%" << RESET
+            << noshowpos << setw(15) << status << "\n";
         }
     }
 
@@ -86,17 +91,18 @@ void printComparison(const map<string, BenchmarkResult>& baseline,
     for (const auto& [name, baselineResult] : baseline) {
         if (current.find(name) == current.end()) {
             cout << left << setw(maxNameLen + 2) << name
-                 << right << setw(15) << fixed << setprecision(2) << baselineResult.throughputMBps
-                 << setw(15) << "N/A"
-                 << setw(12) << "N/A"
-                 << setw(15) << "❌ REMOVED" << "\n";
+            << right << setw(15) << fixed << setprecision(2) << baselineResult.throughputMBps
+            << setw(15) << "N/A"
+            << setw(12) << "N/A"
+            << setw(15) << "❌ REMOVED" << "\n";
         }
     }
 
     cout << "\n";
 }
 
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[])
+{
     set<string> include;
     set<string> exclude;
     string baselineRef;
@@ -107,11 +113,11 @@ int main(int argc, char* argv[]) {
     // Check for help
     if (args.contains("--help") || args.contains("-h")) {
         cout << "Usage: " << argv[0] << " [options]\n"
-             << "Options:\n"
-             << "  --baseline <ref>  Compare against a git ref (branch, tag, or commit)\n"
-             << "  -only <test>      Run only specified test\n"
-             << "  -except <test>    Run all tests except specified\n"
-             << "  --help            Show this help message\n";
+        << "Options:\n"
+        << "  --baseline <ref>  Compare against a git ref (branch, tag, or commit)\n"
+        << "  -only <test>      Run only specified test\n"
+        << "  -except <test>    Run all tests except specified\n"
+        << "  --help            Show this help message\n";
         return 0;
     }
 
@@ -128,9 +134,11 @@ int main(int argc, char* argv[]) {
         exclude.insert(args["-except"]);
     }
 
+    tpunit::ConsoleOutputWriter outputWriter(args.contains("-v") || args.contains("--verbose"));
+
     if (baselineRef.empty()) {
         // Normal benchmark run
-        return runBenchmarks(include, exclude) ? 0 : 1;
+        return runBenchmarks(include, exclude, outputWriter) ? 0 : 1;
     }
 
     // Baseline comparison mode
@@ -190,7 +198,7 @@ int main(int argc, char* argv[]) {
 
     // Run baseline benchmarks
     cout << "\nRunning baseline benchmarks...\n";
-    if (!runBenchmarks(include, exclude)) {
+    if (!runBenchmarks(include, exclude, outputWriter)) {
         cerr << "Baseline benchmarks failed\n";
         SExecShell("git checkout " + currentRef, nullptr);
         if (hasUncommitted) {
@@ -225,7 +233,7 @@ int main(int argc, char* argv[]) {
 
     // Run current benchmarks
     cout << "\nRunning current benchmarks...\n";
-    if (!runBenchmarks(include, exclude)) {
+    if (!runBenchmarks(include, exclude, outputWriter)) {
         cerr << "Current benchmarks failed\n";
         return 1;
     }
@@ -239,8 +247,8 @@ int main(int argc, char* argv[]) {
     for (const auto& [name, currentResult] : currentResults) {
         auto it = baselineResults.find(name);
         if (it != baselineResults.end()) {
-            double changePercent = ((currentResult.throughputMBps - it->second.throughputMBps) 
-                                   / it->second.throughputMBps) * 100.0;
+            double changePercent = ((currentResult.throughputMBps - it->second.throughputMBps)
+                / it->second.throughputMBps) * 100.0;
             if (changePercent > SIGNIFICANT_CHANGE_THRESHOLD) {
                 improved++;
             } else if (changePercent < (-1 * SIGNIFICANT_CHANGE_THRESHOLD)) {
@@ -252,9 +260,9 @@ int main(int argc, char* argv[]) {
     }
 
     cout << BOLD << "Summary: " << RESET
-              << GREEN << improved << " improved" << RESET << ", "
-              << RED << regressed << " regressed" << RESET << ", "
-              << unchanged << " unchanged\n\n";
-    
+    << GREEN << improved << " improved" << RESET << ", "
+    << RED << regressed << " regressed" << RESET << ", "
+    << unchanged << " unchanged\n\n";
+
     return 0;
 }

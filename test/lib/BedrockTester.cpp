@@ -1,3 +1,4 @@
+#include <libstuff/JSON/Utils.h>
 #include "BedrockTester.h"
 #include "libstuff/libstuff.h"
 
@@ -13,13 +14,17 @@
 #include <sqlitecluster/SQLite.h>
 #include <test/lib/BedrockTester.h>
 #include <test/lib/tpunit++.hpp>
+#include <test/lib/RemoteSQLite.h>
 
 PortMap BedrockTester::ports;
 mutex BedrockTester::_testersMutex;
 set<BedrockTester*> BedrockTester::_testers;
 bool BedrockTester::ENABLE_HCTREE{false};
+bool BedrockTester::VERBOSE_LOGGING{false};
+bool BedrockTester::QUIET_LOGGING{false};
 
-string BedrockTester::getTempFileName(const string& prefix) {
+string BedrockTester::getTempFileName(const string& prefix)
+{
     string templateStr = "/tmp/" + prefix + "bedrocktest_XXXXXX.db";
     // The final templateStr needs to be creatable, mkstemps ensure it
     const int filedes = mkstemps(templateStr.data(), 3);
@@ -27,7 +32,8 @@ string BedrockTester::getTempFileName(const string& prefix) {
     return templateStr;
 }
 
-void BedrockTester::stopAll() {
+void BedrockTester::stopAll()
+{
     lock_guard<decltype(_testersMutex)> lock(_testersMutex);
     for (auto p : _testers) {
         p->stopServer(SIGKILL);
@@ -42,6 +48,7 @@ BedrockTester::BedrockTester(const map<string, string>& args,
                              bool startImmediately,
                              const string& bedrockBinary,
                              atomic<uint64_t>* alternateCounter) :
+    remoteMode(ENABLE_HCTREE),
     _serverPort(serverPort ?: ports.getPort()),
     _nodePort(nodePort ?: ports.getPort()),
     _controlPort(controlPort ?: ports.getPort()),
@@ -66,7 +73,8 @@ BedrockTester::BedrockTester(const map<string, string>& args,
     }
 
     string dbFileName = getTempFileName();
-    map <string, string> defaultArgs = {
+    string shutdownReasonFileName = getTempFileName("shutdown_reason_");
+    map<string, string> defaultArgs = {
         {"-db", dbFileName},
         {"-serverHost", "127.0.0.1:" + to_string(_serverPort)},
         {"-nodeName", "bedrock_test"},
@@ -78,21 +86,25 @@ BedrockTester::BedrockTester(const map<string, string>& args,
         {"-workerThreads", "8"},
         {"-mmapSizeGB", "1"},
         {"-maxJournalSize", "25000"},
-        {"-v", ""},
         {"-extraExceptionLogging", ""},
-        {"-enableMultiWrite", "true"},
         {"-escalateOverHTTP", "true"},
         {"-cacheSize", "1000"},
         {"-parallelReplication", "true"},
-        {"-metricPlugins", "STATSD"},
-        {"-statsdServer", "10.0.130.11:9125"},
         // Currently breaks only in Travis and needs debugging, which has been removed, maybe?
         //{"-logDirectlyToSyslogSocket", ""},
         {"-testName", currentTestName},
+        {"-testShutdownReasonFile", shutdownReasonFileName},
     };
 
     if (ENABLE_HCTREE) {
         defaultArgs["-newDBsUseHctree"] = "";
+        defaultArgs["-hctreeExperimentalMode"] = "";
+    }
+    if (VERBOSE_LOGGING) {
+        defaultArgs["-v"] = "";
+    }
+    if (QUIET_LOGGING) {
+        defaultArgs["-q"] = "";
     }
 
     // Set defaults.
@@ -133,18 +145,21 @@ BedrockTester::BedrockTester(const map<string, string>& args,
     }
 }
 
-BedrockTester::~BedrockTester() {
+BedrockTester::~BedrockTester()
+{
     if (_db) {
         delete _db;
     }
     if (_serverPID) {
-        stopServer();
+        // Note that we cannot call the subclass override in destructors
+        BedrockTester::stopServer();
     }
 
     SFileExists(_args["-db"].c_str()) && unlink(_args["-db"].c_str());
     SFileExists((_args["-db"] + "-shm").c_str()) && unlink((_args["-db"] + "-shm").c_str());
     SFileExists((_args["-db"] + "-wal").c_str()) && unlink((_args["-db"] + "-wal").c_str());
     SFileExists((_args["-db"] + "-wal2").c_str()) && unlink((_args["-db"] + "-wal2").c_str());
+    SFileDelete(_args["-testShutdownReasonFile"]);
 
     ports.returnPort(_serverPort);
     ports.returnPort(_nodePort);
@@ -154,20 +169,23 @@ BedrockTester::~BedrockTester() {
     _testers.erase(this);
 }
 
-void BedrockTester::updateArgs(const map<string, string>& args) {
+void BedrockTester::updateArgs(const map<string, string>& args)
+{
     for (auto& row : args) {
         _args[row.first] = row.second;
     }
 }
 
-string BedrockTester::getArg(const string& arg) const {
+string BedrockTester::getArg(const string& arg) const
+{
     if (_args.find(arg) != _args.end()) {
         return _args.at(arg);
     }
     return "";
 }
 
-void BedrockTester::autoAttachDebugger() {
+void BedrockTester::autoAttachDebugger()
+{
     const char* autoAttachConfigFile = getenv("BEDROCK_AUTO_ATTACH_DEBUGGER_CONFIG");
     if (!autoAttachConfigFile || !SFileExists(autoAttachConfigFile)) {
         return;
@@ -176,15 +194,15 @@ void BedrockTester::autoAttachDebugger() {
     // Load the configuration and parse it
     string configStr;
     SFileLoad(autoAttachConfigFile, configStr);
-    STable config = SParseJSONObject(configStr);
+    JSON::Value config = JSON::Value::parse(configStr);
 
     // Get the rpc server and inject the current pid
-    string rpcServer = config["rpcServer"];
+    string rpcServer = config["rpcServer"].getString();
     config["pid"] = getpid();
 
     // Create, connect and send the config to the lldb RPC server
     int socket = S_socket(rpcServer, true, false, true);
-    SFastBuffer serialized(SComposeJSONObject(config));
+    SFastBuffer serialized(config.serialize());
     S_sendconsume(socket, serialized);
 
     // Half close the socket (we're no longer writing to it. FIN is sent)
@@ -196,7 +214,9 @@ void BedrockTester::autoAttachDebugger() {
     ::close(socket);
 }
 
-string BedrockTester::startServer(bool wait) {
+void BedrockTester::startServerInBackground()
+{
+    SFileSave(_args["-testShutdownReasonFile"], "");
     int childPID = fork();
     if (childPID == -1) {
         cout << "Fork failed, acting like server died." << endl;
@@ -214,8 +234,6 @@ string BedrockTester::startServer(bool wait) {
             }
         }
 
-
-
         // Make sure the ports we need are free.
         int portsFree = 0;
         portsFree |= ports.waitForPort(_serverPort);
@@ -224,7 +242,7 @@ string BedrockTester::startServer(bool wait) {
 
         if (portsFree) {
             cout << "At least one port wasn't free (of: " << _serverPort << ", " << _nodePort << ", "
-                 << _controlPort << ") to start server, things will probably fail." << endl;
+            << _controlPort << ") to start server, things will probably fail." << endl;
         }
 
 #ifdef VALGRIND
@@ -246,11 +264,11 @@ string BedrockTester::startServer(bool wait) {
 #endif
 
         // Convert our c++ strings to old-school C strings for exec.
-        char** cargs = (char**)malloc((args.size() + 1) * sizeof(char*));
+        char** cargs = (char**) malloc((args.size() + 1) * sizeof(char*));
         int count = 0;
-        for(const string& arg : args) {
+        for (const string& arg : args) {
             const size_t argSize = arg.size() + 1;
-            cargs[count] = (char*)malloc(argSize);
+            cargs[count] = (char*) malloc(argSize);
             strlcpy(cargs[count], arg.c_str(), argSize);
             count++;
         }
@@ -271,47 +289,70 @@ string BedrockTester::startServer(bool wait) {
     } else {
         // We'll kill this later.
         _serverPID = childPID;
+    }
+}
 
-        // Wait for the server to start up.
-        // TODO: Make this not take so long, particularly in Travis. This probably really requires making the server
-        // come up faster, not a change in how we wait for it, though it would be nice if we could do something
-        // besides this 100ms polling.
-        bool needSocket = true;
-        uint64_t startTime = STimeNow();
-
-        while (1) {
-            // Give up after a minute. This will fail the remainder of the test, but won't hang indefinitely.
-            if (startTime + 60'000'000 < STimeNow()) {
-                cout << "startServer(): ran out of time waiting for server to start" << endl;
-                break;
-            }
-            if (needSocket) {
-                int socket = 0;
-                socket = S_socket(wait ? _args["-serverHost"] : _args["-controlPort"], true, false, true);
-                if (socket == -1) {
-                    usleep(100000); // 0.1 seconds.
-                    continue;
-                }
-                ::shutdown(socket, SHUT_RDWR);
-                ::close(socket);
-                needSocket = false;
-            }
-
-            // We've successfully opened a socket, so let's try and send a command.
-            SData status("Status");
-            auto result = executeWaitMultipleData({status}, 1, !wait);
-            if (result[0].methodLine == "200 OK") {
-                return result[0].content;
-            }
-            // This will happen if the server's not up yet. We'll just try again.
-            usleep(50'000); // 0.05 seconds.
-            continue;
+string BedrockTester::startServer(bool wait)
+{
+    startServerInBackground();
+    bool needSocket = true;
+    const uint64_t startTime = STimeNow();
+    while (true) {
+        if (startTime + 60'000'000 < STimeNow()) {
+            cout << "startServer(): ran out of time waiting for server to start" << endl;
+            break;
         }
+        if (needSocket) {
+            int socket = S_socket(wait ? _args["-serverHost"] : _args["-controlPort"], true, false, true);
+            if (socket == -1) {
+                usleep(100'000);
+                continue;
+            }
+            S_close(&socket);
+            needSocket = false;
+        }
+
+        SData status("Status");
+        auto result = executeWaitMultipleData({status}, 1, !wait); //NOLINT(clang-analyzer-optin.cplusplus.VirtualCall)
+        if (result[0].methodLine == "200 OK") {
+            return result[0].content;
+        }
+        usleep(50'000);
     }
     return "";
 }
 
-void BedrockTester::stopServer(int signal) {
+bool BedrockTester::waitForProcessExit(int pid, int& status, uint64_t timeoutUS)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    const uint64_t deadline = STimeNow() + timeoutUS;
+    while (STimeNow() < deadline) {
+        const pid_t result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            return true;
+        }
+        if (result < 0 && errno != EINTR) {
+            return false;
+        }
+        usleep(50'000);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return false;
+}
+
+bool BedrockTester::waitForExit(int& status, uint64_t timeoutUS)
+{
+    const bool exited = waitForProcessExit(_serverPID, status, timeoutUS);
+    _serverPID = 0;
+    return exited;
+}
+
+void BedrockTester::stopServer(int signal)
+{
     if (_serverPID) {
         kill(_serverPID, signal);
         int status;
@@ -320,10 +361,12 @@ void BedrockTester::stopServer(int signal) {
     }
 }
 
-string BedrockTester::executeWaitVerifyContent(const SData& request, const string& expectedResult, bool control, uint64_t retryTimeoutUS) {
+string BedrockTester::executeWaitVerifyContent(const SData& request, const string& expectedResult, bool control, uint64_t retryTimeoutUS)
+{
     uint64_t start = STimeNow();
     vector<SData> results;
-    do {
+    do
+    {
         results = BedrockTester::executeWaitMultipleData({request}, 1, control);
 
         if (results.size() > 0 && SStartsWith(results[0].methodLine, expectedResult)) {
@@ -331,8 +374,7 @@ string BedrockTester::executeWaitVerifyContent(const SData& request, const strin
             break;
         }
         usleep(100'000);
-
-    } while(STimeNow() < start + retryTimeoutUS);
+    } while (STimeNow() < start + retryTimeoutUS);
 
     if (results.size() == 0) {
         STHROW("No result.");
@@ -347,12 +389,28 @@ string BedrockTester::executeWaitVerifyContent(const SData& request, const strin
     return results[0].content;
 }
 
-STable BedrockTester::executeWaitVerifyContentTable(const SData& request, const string& expectedResult) {
-    string result = executeWaitVerifyContent(request, expectedResult);
-    return SParseJSONObject(result);
+STable BedrockTester::executeWaitVerifyContentTable(const SData& request, const string& expectedResult)
+{
+    const string result = executeWaitVerifyContent(request, expectedResult);
+    // Commands may return an empty or non-JSON body, including successful asynchronous requests.
+    // Keep this helper's existing empty-table result for bodies that are not JSON objects.
+    if (result.empty() || result.find('\0') != string::npos) {
+        return {};
+    }
+    JSON::Value json;
+    try {
+        json = JSON::Value::parse(result);
+    } catch (const JSON::Error&) {
+        return {};
+    }
+    if (!json.isObject()) {
+        return {};
+    }
+    return JSON::Utils::toSTable(json);
 }
 
-vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int connections, bool control, bool returnOnDisconnect, int* errorCode) {
+vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int connections, bool control, bool returnOnDisconnect, int* errorCode)
+{
     // Synchronize dequeuing requests, and saving results.
     recursive_mutex listLock;
 
@@ -364,7 +422,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
     int currentIndex = 0;
 
     // This is the list of threads that we'll use for each connection.
-    list <thread> threads;
+    list<thread> threads;
 
     //reset the error code.
     if (errorCode) {
@@ -374,7 +432,8 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
     // Spawn a thread for each connection.
     for (int i = 0; i < connections; i++) {
         threads.emplace_back([&](){
-            int socket = 0;
+            int socket = -1;
+            int lastSocketError = 0;
 
             // This continues until there are no more requests to process.
             bool timedOut = false;
@@ -382,13 +441,12 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
             size_t myIndex = 0;
             SData myRequest;
             while (true) {
-
                 // This tries to create a socket to Bedrock on the correct port.
                 uint64_t sendStart = STimeNow();
                 while (true) {
                     // If there's no socket, create a socket.
-                    if (socket <= 0) {
-                        socket = S_socket((control ? _args["-controlPort"] : _args["-serverHost"]), true, false, true);
+                    if (socket == -1) {
+                        socket = S_socket((control ? _args["-controlPort"] : _args["-serverHost"]), true, false, true, &lastSocketError);
                     }
 
                     // If that failed, we'll continue our main loop and try again.
@@ -402,7 +460,39 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                                 *errorCode = 2;
                             }
                             if (timeout) {
-                                cout << "executeWaitMultipleData(): ran out of time waiting for socket" << endl;
+                                lock_guard<recursive_mutex> lock(listLock);
+                                const string& host = control ? _args["-controlPort"] : _args["-serverHost"];
+                                int serverPID = _serverPID;
+                                int serverStatus = 0;
+                                bool serverExited = serverPID && waitpid(serverPID, &serverStatus, WNOHANG) == serverPID;
+                                if (serverExited) {
+                                    _serverPID = 0;
+                                }
+                                bool serverAlive = serverPID && !serverExited && (kill(serverPID, 0) == 0 || errno == EPERM);
+                                string serverState = serverAlive ? "running" : "not running";
+                                if (serverExited) {
+                                    if (WIFEXITED(serverStatus)) {
+                                        serverState = "exited with code " + to_string(WEXITSTATUS(serverStatus));
+                                    } else if (WIFSIGNALED(serverStatus)) {
+                                        serverState = "terminated by signal " + to_string(WTERMSIG(serverStatus));
+                                    }
+                                }
+                                int controlSocketError = lastSocketError;
+                                int controlSocket = -1;
+                                bool controlPortReachable = false;
+                                if (!control) {
+                                    controlSocketError = 0;
+                                    controlSocket = S_socket(_args["-controlPort"], true, false, true, &controlSocketError);
+                                    controlPortReachable = controlSocket != -1;
+                                }
+                                S_close(&controlSocket);
+                                string shutdownReason = SFileLoad(_args["-testShutdownReasonFile"]);
+                                cout << "executeWaitMultipleData(): ran out of time waiting for socket on '" << host
+                                << "' after error " << lastSocketError << " ('" << strerror(lastSocketError)
+                                << "'), server PID " << serverPID << " is " << serverState
+                                << ", control port is " << (controlPortReachable ? "reachable" : "unreachable")
+                                << " (error " << controlSocketError << " '" << strerror(controlSocketError)
+                                << "'), shutdown reason: '" << shutdownReason << "'" << endl;
                             }
                             return;
                         }
@@ -447,9 +537,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                     bool result = S_sendconsume(socket, sendBuffer);
                     if (!result) {
                         cout << "Failed to send! Probably disconnected. Should we reconnect?" << endl;
-                        ::shutdown(socket, SHUT_RDWR);
-                        ::close(socket);
-                        socket = -1;
+                        S_close(&socket);
                         if (returnOnDisconnect) {
                             if (errorCode) {
                                 *errorCode = 3;
@@ -478,9 +566,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                     if (readSock.revents & POLLIN) {
                         bool result = S_recvappend(socket, recvBuffer);
                         if (!result) {
-                            ::shutdown(socket, SHUT_RDWR);
-                            ::close(socket);
-                            socket = -1;
+                            S_close(&socket);
                             if (errorCode) {
                                 *errorCode = 4;
                             }
@@ -491,9 +577,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                         }
                     } else if (readSock.revents & POLLHUP) {
                         cout << "Failure in readSock.revents & POLLHUP" << endl;
-                        ::shutdown(socket, SHUT_RDWR);
-                        ::close(socket);
-                        socket = -1;
+                        S_close(&socket);
                         if (errorCode) {
                             *errorCode = 5;
                         }
@@ -519,9 +603,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                         responseData.methodLine = "000 Timeout";
                         responseData.content = content;
                         results[myIndex] = move(responseData);
-                        ::shutdown(socket, SHUT_RDWR);
-                        ::close(socket);
-                        socket = 0;
+                        S_close(&socket);
                         break;
                     } else if (!timedOut) {
                         // Ok, done, let's lock again and insert this in the results.
@@ -537,9 +619,7 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
                         responseData.content = content;
                         results[myIndex] = move(responseData);
                         if (headers["Connection"] == "close") {
-                            ::shutdown(socket, SHUT_RDWR);
-                            ::close(socket);
-                            socket = 0;
+                            S_close(&socket);
                             break;
                         }
                     }
@@ -547,15 +627,12 @@ vector<SData> BedrockTester::executeWaitMultipleData(vector<SData> requests, int
             }
 
             // Close our socket if it's not already an error code.
-            if (socket != -1) {
-                ::shutdown(socket, SHUT_RDWR);
-                ::close(socket);
-            }
+            S_close(&socket);
         });
     }
 
     // Wait for our threads to finish.
-    for (thread& t : threads) {
+    for (thread & t : threads) {
         t.join();
     }
 
@@ -567,16 +644,25 @@ SQLite& BedrockTester::getSQLiteDB()
 {
     lock_guard<decltype(_dbMutex)> lock(_dbMutex);
     if (!_db) {
-        // Assumes wal2 mode.
-        _db = new SQLite(_args["-db"], 1000000, 3000000, -1, 0, ENABLE_HCTREE);
+        if (remoteMode) {
+            _db = new RemoteSQLite(this);
+        } else {
+            _db = new SQLite(_args["-db"], 1000000, 3000000, -1, 0, ENABLE_HCTREE);
+        }
     }
     return *_db;
 }
 
-void BedrockTester::freeDB() {
-    lock_guard<decltype(_dbMutex)> lock(_dbMutex);
-    delete _db;
-    _db = nullptr;
+void BedrockTester::freeDB()
+{
+    // IMPORTANT: Do not free the pointer in remote mode. Doing so is both inefficient and unsafe,
+    // as it leads to a dangling reference because executeWaitMultipleData (called in that mode)
+    // might call this function.
+    if (!remoteMode) {
+        lock_guard<decltype(_dbMutex)> lock(_dbMutex);
+        delete _db;
+        _db = nullptr;
+    }
 }
 
 string BedrockTester::readDB(const string& query, bool online, int64_t timeoutMS)
@@ -600,7 +686,7 @@ string BedrockTester::readDB(const string& query, bool online, int64_t timeoutMS
 
 bool BedrockTester::readDB(const string& query, SQResult& result, bool online, int64_t timeoutMS)
 {
-    if (ENABLE_HCTREE && online) {
+    if (remoteMode && online) {
         string fixedQuery = query;
         if (!SEndsWith(query, ";")) {
             fixedQuery += ";";
@@ -608,43 +694,38 @@ bool BedrockTester::readDB(const string& query, SQResult& result, bool online, i
         result.clear();
         SData command("Query");
         command["Query"] = fixedQuery;
-        command["Format"] = "JSON";
+        command["ReadDBFlags"] = "-json";
         if (timeoutMS) {
             command["timeout"] = to_string(timeoutMS);
         }
         auto commandResult = executeWaitMultipleData({command}, 1);
-        auto row0 = SParseJSONObject(commandResult[0].content)["rows"];
-        auto headerString = SParseJSONObject(commandResult[0].content)["headers"];
-
-        list<string> headers = SParseJSONArray(headerString);
-        for (const auto& h : headers) {
-            result.headers.push_back(h);
+        if (commandResult[0].methodLine == "400 Unique Constraints Violation") {
+            throw SQLite::constraint_error();
         }
+        result.deserialize(commandResult[0].content);
 
-        list<string> rows = SParseJSONArray(row0);
-        for (const string& rowStr : rows) {
-            list<string> vals = SParseJSONArray(rowStr);
-            SQResultRow row(result);
-            for (auto& v : vals) {
-                row.push_back(v);
-            }
-            result.emplace_back(move(row));
-        }
         return true;
     } else {
-        SQLite& db = getSQLiteDB();
-        db.beginTransaction();
-        bool success = db.read(query, result);
-        db.rollback();
+        optional<SQLite> optionalDB;
+        if (remoteMode) {
+            optionalDB.emplace(_args["-db"], 1000000, 3000000, -1, 0, ENABLE_HCTREE);
+        }
+        SQLite& localDB = optionalDB ? *optionalDB : getSQLiteDB();
+        localDB.beginTransaction();
+        bool success = localDB.read(query, result);
+        localDB.rollback();
         return success;
     }
 }
 
-bool BedrockTester::waitForStatusTerm(const string& term, const string& testValue, uint64_t timeoutUS) {
+bool BedrockTester::waitForStatusTerm(const string& term, const string& testValue, uint64_t timeoutUS)
+{
     uint64_t start = STimeNow();
     while (STimeNow() < start + timeoutUS) {
         try {
-            string result = SParseJSONObject(BedrockTester::executeWaitVerifyContent(SData("Status"), "200", true))[term];
+            // Status callers use the same case-insensitive field names as SData.
+            auto status = JSON::Utils::toSTable(JSON::Value::parse(BedrockTester::executeWaitVerifyContent(SData("Status"), "200", true)));
+            const string result = status[term];
 
             // if the value matches, return, otherwise wait
             if (result == testValue) {
@@ -658,11 +739,12 @@ bool BedrockTester::waitForStatusTerm(const string& term, const string& testValu
     return false;
 }
 
-bool BedrockTester::waitForLeadingFollowing(uint64_t timeoutUS) {
+bool BedrockTester::waitForLeadingFollowing(uint64_t timeoutUS)
+{
     uint64_t start = STimeNow();
     while (STimeNow() < start + timeoutUS) {
         try {
-            string result = SParseJSONObject(BedrockTester::executeWaitVerifyContent(SData("Status"), "200", true))["state"];
+            string result = JSON::Value::parse(BedrockTester::executeWaitVerifyContent(SData("Status"), "200", true))["state"].getString();
 
             // if the value matches, return, otherwise wait
             if (result == "LEADING" || result == "FOLLOWING") {
@@ -686,6 +768,7 @@ int BedrockTester::getPID() const
     return _serverPID;
 }
 
-void BedrockTester::setEnforceCommandOrder(bool enforce) {
+void BedrockTester::setEnforceCommandOrder(bool enforce)
+{
     _enforceCommandOrder = enforce;
 }

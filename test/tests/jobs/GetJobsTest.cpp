@@ -1,3 +1,4 @@
+#include <libstuff/JSON/Value.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -7,7 +8,8 @@
 #include <test/tests/jobs/JobTestHelper.h>
 
 // Get the difference in seconds between a and b
-uint64_t absoluteDiff(time_t a, time_t b) {
+uint64_t absoluteDiff(time_t a, time_t b)
+{
     if (a > b) {
         return a - b;
     }
@@ -15,25 +17,30 @@ uint64_t absoluteDiff(time_t a, time_t b) {
 }
 
 // Retrieve job data.
-SQResult getAllJobData(BedrockTester& tester) {
+SQResult getAllJobData(BedrockTester& tester)
+{
     SData request;
     request.methodLine = "Query";
     request["query"] = "SELECT jobID, state, lastRun, nextRun FROM jobs;";
     request["nowhere"] = "true";
-    request["format"] = "json";
+    request["ReadDBFlags"] = "-json";
     auto jobJSON = tester.executeWaitMultipleData({request});
     SQResult jobData;
     jobData.deserialize(jobJSON[0].content);
     return jobData;
 }
 
-struct GetJobsTest : tpunit::TestFixture {
+struct GetJobsTest : tpunit::TestFixture
+{
     GetJobsTest()
         : tpunit::TestFixture("GetJobs",
-                              TEST(GetJobsTest::getJobs)) { }
+                              TEST(GetJobsTest::getJobs))
+    {
+    }
 
     static constexpr auto jobName = "TestJobName";
-    void getJobs() {
+    void getJobs()
+    {
         // Create a tester.
         BedrockTester tester({{"-plugins", "Jobs,DB"}}, {});
 
@@ -58,8 +65,8 @@ struct GetJobsTest : tpunit::TestFixture {
         // And save their IDs in the same order we created them.
         vector<uint64_t> jobIDs;
         for (auto& result : createResults) {
-            auto jsonResponse = SParseJSONObject(result.content);
-            jobIDs.push_back(stoull(jsonResponse["jobID"]));
+            auto jsonResponse = JSON::Value::parse(result.content);
+            jobIDs.push_back(jsonResponse["jobID"].getUint());
         }
 
         // Now we sleep for a couple seconds to verify that "scheduled" and "started" are different times.
@@ -70,8 +77,8 @@ struct GetJobsTest : tpunit::TestFixture {
         request["name"] = jobName;
         request["numResults"] = "5";
         auto runResult = tester.executeWaitMultipleData({request});
-        auto jsonResponse = SParseJSONObject(runResult[0].content);
-        auto jsonJobs = SParseJSONArray(jsonResponse["jobs"]);
+        auto jsonResponse = JSON::Value::parse(runResult[0].content);
+        auto jsonJobs = jsonResponse["jobs"];
         ASSERT_EQUAL(jsonJobs.size(), 3);
 
         // Now we should have three jobs that are "running".

@@ -1,11 +1,13 @@
 #include "SSocketPool.h"
 
 SSocketPool::SSocketPool(const string& host)
-  : host(host),
-    _timeoutThread(&SSocketPool::_timeoutThreadFunc, this) {
+    : host(host),
+    _timeoutThread(&SSocketPool::_timeoutThreadFunc, this)
+{
 }
 
-SSocketPool::~SSocketPool() {
+SSocketPool::~SSocketPool()
+{
     {
         unique_lock<mutex> lock(_poolMutex);
         _exit = true;
@@ -14,7 +16,8 @@ SSocketPool::~SSocketPool() {
     _timeoutThread.join();
 }
 
-void SSocketPool::_timeoutThreadFunc() {
+void SSocketPool::_timeoutThreadFunc()
+{
     // NOTE: there's nothing preventing multiple threads with the same name.
     SInitialize("SocketPool");
     while (true) {
@@ -45,27 +48,62 @@ void SSocketPool::_timeoutThreadFunc() {
     }
 }
 
-unique_ptr<STCPManager::Socket> SSocketPool::getSocket() {
-    {
-        // If there's an existing socket, return it.
-        lock_guard<mutex> lock(_poolMutex);
-        if (_sockets.size()) {
-            pair<chrono::steady_clock::time_point, unique_ptr<STCPManager::Socket>> s = move(_sockets.front());
+unique_ptr<STCPManager::Socket> SSocketPool::getSocket()
+{
+    while (true) {
+        unique_ptr<STCPManager::Socket> socket;
+        {
+            lock_guard<mutex> lock(_poolMutex);
+            if (_sockets.empty()) {
+                break;
+            }
+            socket = move(_sockets.front().second);
             _sockets.pop_front();
-            return move(s.second);
         }
+
+        // Verify the socket is still alive before returning it.
+        if (socket->state.load() != STCPManager::Socket::CLOSED) {
+            struct pollfd pfd = {socket->s, POLLIN | POLLOUT, 0};
+            int ret = poll(&pfd, 1, 0);
+            if (ret >= 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLIN))) {
+                return socket;
+            }
+        }
+
+        // Socket is dead, discard it (destructor closes fd).
+        SINFO("[SOCKET] Discarding stale socket from pool for host '" << host << "'.");
     }
 
-    // If we get here, we need to create a socket to return. No need to hold the lock, so it goes out of scope.
+    // No live pooled socket available, create a new one. No need to hold the lock, so it goes out of scope.
     try {
-        // TODO: Allow S_socket to take a parsed address instead of redoing all the parsing each time.
-        return unique_ptr<STCPManager::Socket>(new STCPManager::Socket(host));
+        // Note: this can sometimes block on resolving DNS (See: _getAddress).
+        return unique_ptr<STCPManager::Socket>(new STCPManager::Socket(_getAddress()));
     } catch (const SException& exception) {
         return nullptr;
     }
 }
 
-void SSocketPool::returnSocket(unique_ptr<STCPManager::Socket>&& s) {
+sockaddr_in SSocketPool::_getAddress()
+{
+    lock_guard<mutex> lock(_addressMutex);
+
+    // A pool talks to one host for its whole life, so the address is almost always the same one we looked up last time.
+    // We do re-resolve every 10 seconds to accomodate load balancers and such.
+    if (_addressTime == chrono::steady_clock::time_point{} ||
+        (chrono::steady_clock::now() - _addressTime) > addressTimeout) {
+        sockaddr_in addr;
+        if (!SResolveHost(host, addr)) {
+            STHROW("Couldn't resolve '" + host + "'");
+        }
+        _address = addr;
+        _addressTime = chrono::steady_clock::now();
+    }
+
+    return _address;
+}
+
+void SSocketPool::returnSocket(unique_ptr<STCPManager::Socket>&& s)
+{
     if (s == nullptr) {
         SWARN("[SOCKET] Trying to return a null socket to the pool, this should not happen.");
         return;

@@ -2,12 +2,16 @@
 #include <libstuff/SData.h>
 #include <test/clustertest/BedrockClusterTester.h>
 
-struct EscalateTest : tpunit::TestFixture {
+struct EscalateTest : tpunit::TestFixture
+{
     EscalateTest() : tpunit::TestFixture("Escalate", BEFORE_CLASS(EscalateTest::setup),
-                                                     AFTER_CLASS(EscalateTest::teardown),
-                                                     TEST(EscalateTest::test),
-                                                     TEST(EscalateTest::testSerializedData),
-                                                     TEST(EscalateTest::socketReuse)) { }
+                                         AFTER_CLASS(EscalateTest::teardown),
+                                         TEST(EscalateTest::test),
+                                         TEST(EscalateTest::testSerializedData),
+                                         TEST(EscalateTest::testSerializedDataException),
+                                         TEST(EscalateTest::socketReuse))
+    {
+    }
 
     BedrockClusterTester* tester = nullptr;
 
@@ -27,11 +31,9 @@ struct EscalateTest : tpunit::TestFixture {
     // add some sort of file locking to the reading/writing from this file.
     void test()
     {
-
         // We're going to send a command to a follower.
         BedrockTester& brtester = tester->getTester(1);
         SData cmd("testescalate");
-        cmd["writeConsistency"] = "ASYNC";
         cmd["tempFile"] = BedrockTester::getTempFileName("escalate_test");
         brtester.executeWaitMultipleData({cmd});
 
@@ -68,6 +70,16 @@ struct EscalateTest : tpunit::TestFixture {
         resultComponenets.pop_front();
     }
 
+    void testSerializedDataException()
+    {
+        // We're going to escalate from follower 1.
+        BedrockTester& brtester = tester->getTester(1);
+        SData cmd("EscalateSerializedData");
+        cmd["throw"] = "true";
+        SData result = brtester.executeWaitMultipleData({cmd})[0];
+        ASSERT_EQUAL("500 BAD DESERIALIZE", result.methodLine);
+    }
+
     // Note: see this PR: https://github.com/Expensify/Bedrock/pull/1308 for the reasoning behind this test.
     void socketReuse()
     {
@@ -76,7 +88,6 @@ struct EscalateTest : tpunit::TestFixture {
 
         // Build a command.
         SData cmd("testescalate");
-        cmd["writeConsistency"] = "ASYNC";
         cmd["tempFile"] = BedrockTester::getTempFileName("escalate_test");
 
         // Set this so the follower's socket to leader won't get reused.

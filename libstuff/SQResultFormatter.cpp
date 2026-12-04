@@ -3,29 +3,36 @@
 
 SQResultFormatter::FORMAT_OPTIONS SQResultFormatter::defaultOptions{};
 
-string SQResultFormatter::format(const SQResult& result, SQResultFormatter::FORMAT format, const SQResultFormatter::FORMAT_OPTIONS& options) {
+string SQResultFormatter::format(const SQResult& result, SQResultFormatter::FORMAT format, const SQResultFormatter::FORMAT_OPTIONS& options)
+{
     switch (format) {
         case FORMAT::COLUMN:
             return formatColumn(result, options);
+
         case FORMAT::CSV:
             return formatCSV(result, options);
+
         case FORMAT::TABS:
             return formatTabs(result, options);
+
         case FORMAT::JSON:
             return formatJSON(result, options);
+
         case FORMAT::QUOTE:
             return formatQuote(result, options);
+
         case FORMAT::LIST:
             return formatList(result, options);
     }
 }
 
-string SQResultFormatter::formatJSON(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatJSON(const SQResult& result, const FORMAT_OPTIONS& options)
+{
     // Just output as a simple object
     // This probably isn't super fast, but could be easily optimized if it ever became necessary.
     STable output;
     if (options.header) {
-        output["headers"] = SComposeJSONArray(result.headers);
+        output["headers"] = SComposeJSONArray(result.getHeaders());
     }
     vector<string> jsonRows;
     for (size_t rowIndex = 0; rowIndex < result.size(); ++rowIndex) {
@@ -35,7 +42,9 @@ string SQResultFormatter::formatJSON(const SQResult& result, const FORMAT_OPTION
     return SComposeJSONObject(output);
 }
 
-string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTIONS& options)
+{
+    const auto& headers = result.getHeaders();
     // Match the native format of sqlite3 and handle embedded newlines by
     // splitting cells into physical lines and aligning continuation lines
     // under their respective columns.
@@ -119,13 +128,13 @@ string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTI
         while (byteIndex < input.size()) {
             uint32_t codePoint = utf8Next(input, byteIndex);
             if (codePoint == 0) {
-                continue; // safety
+                continue;     // safety
             }
             if (codePoint < 0x20 || codePoint == 0x7F) {
-                continue; // control -> width 0
+                continue;     // control -> width 0
             }
             if (isCombining(codePoint)) {
-                continue; // zero-width combining
+                continue;     // zero-width combining
             }
             if (isWide(codePoint)) {
                 displayWidthCount += 2;
@@ -147,7 +156,7 @@ string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTI
         string expandedOutput;
         expandedOutput.reserve(input.size());
         size_t byteIndex = 0;
-        size_t visualColumn = 0; // visual column within the cell
+        size_t visualColumn = 0;     // visual column within the cell
         while (byteIndex < input.size()) {
             size_t codePointStart = byteIndex;
             uint32_t codePoint = utf8Next(input, byteIndex);
@@ -189,9 +198,9 @@ string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTI
     };
 
     // Determine column widths: maximum subline length across header and all rows
-    vector<size_t> maxColumnDisplayWidths(result.headers.size());
-    for (size_t i = 0; i < result.headers.size(); i++) {
-        maxColumnDisplayWidths[i] = displayWidth(expandTabs(result.headers[i]));
+    vector<size_t> maxColumnDisplayWidths(headers.size());
+    for (size_t i = 0; i < headers.size(); i++) {
+        maxColumnDisplayWidths[i] = displayWidth(expandTabs(headers[i]));
     }
     for (size_t i = 0; i < result.size(); i++) {
         for (size_t j = 0; j < result[i].size(); j++) {
@@ -212,9 +221,9 @@ string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTI
     if (options.header) {
         // Build header line in a buffer so we can trim trailing spaces
         string headerLine;
-        for (size_t i = 0; i < result.headers.size(); i++) {
-            string headerCell = expandTabs(result.headers[i]);
-            if (i + 1 < result.headers.size()) {
+        for (size_t i = 0; i < headers.size(); i++) {
+            string headerCell = expandTabs(headers[i]);
+            if (i + 1 < headers.size()) {
                 padToWidth(headerCell, maxColumnDisplayWidths[i]);
             }
             if (i != 0) {
@@ -280,7 +289,9 @@ string SQResultFormatter::formatColumn(const SQResult& result, const FORMAT_OPTI
     return output;
 }
 
-string SQResultFormatter::formatQuote(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatQuote(const SQResult& result, const FORMAT_OPTIONS& options)
+{
+    const auto& headers = result.getHeaders();
     auto isNumeric = [](const string& input) -> bool {
         if (input.empty()) {
             return false;
@@ -349,17 +360,17 @@ string SQResultFormatter::formatQuote(const SQResult& result, const FORMAT_OPTIO
     string output;
 
     if (options.header) {
-        for (size_t i = 0; i < result.headers.size(); i++) {
+        for (size_t i = 0; i < headers.size(); i++) {
             if (i) {
                 output.push_back(delimiter);
             }
-            output += quoteSQL(result.headers[i]);
+            output += quoteSQL(headers[i]);
         }
         output.push_back('\n');
     }
 
     for (const auto& row : result) {
-        size_t columnCount = result.headers.empty() ? row.size() : result.headers.size();
+        size_t columnCount = headers.empty() ? row.size() : headers.size();
         for (size_t j = 0; j < columnCount; j++) {
             if (j) {
                 output.push_back(delimiter);
@@ -381,7 +392,9 @@ string SQResultFormatter::formatQuote(const SQResult& result, const FORMAT_OPTIO
     return output;
 }
 
-string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS& options)
+{
+    const auto& headers = result.getHeaders();
     // Standard CSV + sqlite3 shell defaults:
     //  - Separator: comma
     //  - Quote a field if it contains comma, double-quote, CR, LF, any ASCII whitespace/control, or any non-ASCII byte
@@ -391,7 +404,7 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
 
     auto needsQuoting = [](const string& input) -> bool {
         if (input.empty()) {
-            return true; // sqlite shell prints "" for empty strings
+            return true;     // sqlite shell prints "" for empty strings
         }
         for (unsigned char byte : input) {
             if (byte == ',' || byte == '"' || byte == '\n' || byte == '\r') {
@@ -401,7 +414,7 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
                 return true;     // spaces, tabs, other ASCII whitespace/control
             }
             if (byte >= 0x80) {
-                return true;    // non-ASCII bytes (e.g., accented chars, emoji bytes)
+                return true;     // non-ASCII bytes (e.g., accented chars, emoji bytes)
             }
         }
         return false;
@@ -409,7 +422,7 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
 
     auto quoteCSV = [&](const string& input) -> string {
         if (input.empty()) {
-            return "\"\""; // empty string becomes ""
+            return "\"\"";     // empty string becomes ""
         }
         if (!needsQuoting(input)) {
             return input;
@@ -433,11 +446,11 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
     string output;
 
     if (options.header) {
-        for (size_t i = 0; i < result.headers.size(); i++) {
+        for (size_t i = 0; i < headers.size(); i++) {
             if (i) {
                 output.push_back(delimiter);
             }
-            output += quoteCSV(result.headers[i]);
+            output += quoteCSV(headers[i]);
         }
         output.push_back('\n');
     }
@@ -446,7 +459,7 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
     for (const auto& row : result) {
         // If headers are present, cap at header count (sqlite shell does this implicitly
         // as it prints per-column of the statement); otherwise, print all row fields.
-        size_t columnCount = result.headers.empty() ? row.size() : result.headers.size();
+        size_t columnCount = headers.empty() ? row.size() : headers.size();
         for (size_t j = 0; j < columnCount; j++) {
             if (j) {
                 output.push_back(delimiter);
@@ -460,7 +473,9 @@ string SQResultFormatter::formatCSV(const SQResult& result, const FORMAT_OPTIONS
     return output;
 }
 
-string SQResultFormatter::formatTabs(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatTabs(const SQResult& result, const FORMAT_OPTIONS& options)
+{
+    const auto& headers = result.getHeaders();
     // Mimic sqlite3 shell `.mode tabs`:
     //  - Separator is a single TAB character
     //  - No field quoting/escaping; fields are written verbatim
@@ -470,11 +485,11 @@ string SQResultFormatter::formatTabs(const SQResult& result, const FORMAT_OPTION
     string output;
 
     if (options.header) {
-        for (size_t i = 0; i < result.headers.size(); i++) {
+        for (size_t i = 0; i < headers.size(); i++) {
             if (i) {
                 output.push_back(delimiter);
             }
-            output += result.headers[i];
+            output += headers[i];
         }
         output.push_back('\n');
     }
@@ -482,7 +497,7 @@ string SQResultFormatter::formatTabs(const SQResult& result, const FORMAT_OPTION
     // Data rows
     for (const auto& row : result) {
         // If headers are present, output up to header count; otherwise, all fields.
-        size_t columnCount = result.headers.empty() ? row.size() : result.headers.size();
+        size_t columnCount = headers.empty() ? row.size() : headers.size();
         // Trim trailing empty fields so we don't print a trailing tab.
         size_t lastNonEmpty = columnCount;
         while (lastNonEmpty > 0) {
@@ -505,7 +520,9 @@ string SQResultFormatter::formatTabs(const SQResult& result, const FORMAT_OPTION
     return output;
 }
 
-string SQResultFormatter::formatList(const SQResult& result, const FORMAT_OPTIONS& options) {
+string SQResultFormatter::formatList(const SQResult& result, const FORMAT_OPTIONS& options)
+{
+    const auto& headers = result.getHeaders();
     // Mimic sqlite3 shell `.mode list`:
     //  - Columns separated by a pipe ("|")
     //  - Each row on a single line
@@ -516,11 +533,11 @@ string SQResultFormatter::formatList(const SQResult& result, const FORMAT_OPTION
     string output;
 
     if (options.header) {
-        for (size_t i = 0; i < result.headers.size(); i++) {
+        for (size_t i = 0; i < headers.size(); i++) {
             if (i) {
                 output.push_back(delimiter);
             }
-            output += result.headers[i];
+            output += headers[i];
         }
         output.push_back('\n');
     }
