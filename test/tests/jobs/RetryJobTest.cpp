@@ -20,6 +20,7 @@ struct RetryJobTest : tpunit::TestFixture
                               TEST(RetryJobTest::rerunJobGetsNewWorkerAttempt),
                               TEST(RetryJobTest::retireOneEntryFromOversizedJob),
                               TEST(RetryJobTest::checkedRetryWithoutRemovalsKeepsPendingData),
+                              TEST(RetryJobTest::parkedJobWakesOnlyForChangedData),
                               TEST(RetryJobTest::negativeDelay),
                               TEST(RetryJobTest::positiveDelay),
                               TEST(RetryJobTest::delayError),
@@ -459,8 +460,10 @@ struct RetryJobTest : tpunit::TestFixture
         auto changedProgress = removals;
         changedProgress[1]["expectedSHA256"] = string(64, '0');
         retire.content = JSON::Value(changedProgress).serialize();
-        tester->executeWaitVerifyContent(retire, "409 Job entry changed");
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retire))["patchApplied"].getBool());
 
+        const auto afterProgressConflict = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
+        retire["jobAttempt"] = afterProgressConflict["jobs"][0]["jobAttempt"].getString();
         retire.content = JSON::Value(removals).serialize();
         tester->executeWaitVerifyContent(retire);
 
@@ -489,12 +492,150 @@ struct RetryJobTest : tpunit::TestFixture
             {"expectedSHA256", nextAttempt["jobEntryDigests"]["agents"]["pending-0"]},
         });
         retire.content = JSON::Value::singleItemArray(JSON::Value(oldEntry)).serialize();
-        tester->executeWaitVerifyContent(retire, "409 Job entry changed");
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retire))["patchApplied"].getBool());
 
         const auto afterConflict = tester->executeWaitVerifyContentTable(queryJob);
+        ASSERT_EQUAL(afterConflict.at("state"), "QUEUED");
         const auto afterConflictData = JSON::Value::parse(afterConflict.at("data"));
         ASSERT_EQUAL(afterConflictData["agents"]["pending-0"]["revision"].getString(), "C");
         ASSERT_EQUAL(afterConflictData["reportActivityWakeVersion"].getInt(), 9);
+
+        const auto afterEntryConflict = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
+        retire["jobAttempt"] = afterEntryConflict["jobs"][0]["jobAttempt"].getString();
+        // The earlier run can save a completion checkpoint without overwriting the new event.
+        const JSON::Value checkpoint({{"status", "complete"}, {"revision", "A"}});
+        JSON::Value change({{"object", "agentProgress"}, {"key", "receipt-A"},
+                           {"expectedSHA256", JSON::Value()}, {"value", checkpoint}});
+        retire.content = JSON::Value::singleItemArray(JSON::Value(change)).serialize();
+        tester->executeWaitVerifyContent(retire);
+        const auto completedData = JSON::Value::parse(tester->executeWaitVerifyContentTable(queryJob).at("data"));
+        ASSERT_TRUE(completedData["agentProgress"]["receipt-A"] == checkpoint);
+        ASSERT_EQUAL(completedData["agents"]["pending-0"]["revision"].getString(), "C");
+        ASSERT_EQUAL(completedData["reportActivityWakeVersion"].getInt(), 9);
+
+        const auto completing = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
+        retire["jobAttempt"] = completing["jobs"][0]["jobAttempt"].getString();
+        change["value"] = JSON::Value({{"status", "retry"}});
+        retire.content = JSON::Value::singleItemArray(JSON::Value(change)).serialize();
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retire))["patchApplied"].getBool());
+
+        const auto afterAbsenceConflict = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
+        retire["jobAttempt"] = afterAbsenceConflict["jobs"][0]["jobAttempt"].getString();
+        // The checkpoint cannot be removed if an entry was added under its queue key.
+        enqueue["data"] = R"({"agents":{"completed":{"revision":"A"}},"reportActivityWakeVersion":10})";
+        tester->executeWaitVerifyContent(enqueue);
+        const vector<JSON::Value> orphanRetirement = {
+            JSON::Value({{"object", "agentProgress"}, {"key", "receipt-A"},
+                        {"expectedSHA256", SToHex(SHashSHA256(checkpoint.serialize()))}}),
+            JSON::Value({{"object", "agents"}, {"key", "completed"}, {"expectedSHA256", JSON::Value()}}),
+        };
+        retire.content = JSON::Value(orphanRetirement).serialize();
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retire))["patchApplied"].getBool());
+        const auto afterRearrival = JSON::Value::parse(tester->executeWaitVerifyContentTable(queryJob).at("data"));
+        ASSERT_TRUE(afterRearrival["agentProgress"]["receipt-A"] == checkpoint);
+        ASSERT_EQUAL(afterRearrival["agents"]["completed"]["revision"].getString(), "A");
+        ASSERT_EQUAL(afterRearrival["reportActivityWakeVersion"].getInt(), 10);
+
+        const auto afterRequeue = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
+        retire["jobAttempt"] = afterRequeue["jobs"][0]["jobAttempt"].getString();
+        retire.content = R"([{"object":"heldProgress","key":"first","expectedSHA256":null,"value":{"revision":"A"}},{"object":"heldProgress","key":"second","expectedSHA256":null,"value":{"revision":"B"}}])";
+        ASSERT_TRUE(JSON::Value::parse(tester->executeWaitVerifyContent(retire))["patchApplied"].getBool());
+        const auto savedHolds = JSON::Value::parse(tester->executeWaitVerifyContentTable(queryJob).at("data"))["heldProgress"];
+        ASSERT_EQUAL(savedHolds["first"]["revision"].getString(), "A");
+        ASSERT_EQUAL(savedHolds["second"]["revision"].getString(), "B");
+    }
+
+    void parkedJobWakesOnlyForChangedData()
+    {
+        const string name = "checked-parked-job";
+        const string heldData = R"({"agentProgress":{"held-A":{"status":"held"}},"reportActivityWakeVersion":7})";
+        SData enqueue("CreateJob");
+        enqueue["name"] = name;
+        enqueue["unique"] = "true";
+        enqueue["rerunIfDataChanged"] = "true";
+        enqueue["retryAfter"] = "+45 MINUTES";
+        enqueue["data"] = heldData;
+        const string jobID = tester->executeWaitVerifyContentTable(enqueue).at("jobID");
+
+        SData dequeue("GetJob");
+        dequeue["name"] = name;
+        dequeue["jobEntryDigestObjects"] = "agentProgress";
+        const auto first = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        ASSERT_TRUE(first.hasMember("jobDataDigest"));
+
+        SData park("RetryJobWithDataPatch");
+        park["jobID"] = jobID;
+        park["jobAttempt"] = first["jobAttempt"].getString();
+        park["parkIfUnchanged"] = first["jobDataDigest"].getString();
+        park.content = "[]";
+
+        // An arrival after dequeue must stop the active worker from parking it.
+        enqueue["data"] = R"({"reportActivityWakeVersion":8})";
+        tester->executeWaitVerifyContent(enqueue);
+        const auto conflict = JSON::Value::parse(tester->executeWaitVerifyContent(park));
+        ASSERT_FALSE(conflict["patchApplied"].getBool());
+        SData query("QueryJob");
+        query["jobID"] = jobID;
+        const auto queued = tester->executeWaitVerifyContentTable(query);
+        ASSERT_EQUAL(queued.at("state"), "QUEUED");
+        const auto queuedData = JSON::Value::parse(queued.at("data"));
+        ASSERT_EQUAL(queuedData["reportActivityWakeVersion"].getInt(), 8);
+        ASSERT_FALSE(queuedData.hasMember("retryAfterCount"));
+        ASSERT_EQUAL(queuedData["agentProgress"]["held-A"]["status"].getString(), "held");
+
+        const auto second = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        tester->executeWaitVerifyContent(park, "409 Job attempt changed");
+        park["jobAttempt"] = second["jobAttempt"].getString();
+        park["parkIfUnchanged"] = second["jobDataDigest"].getString();
+        ASSERT_TRUE(JSON::Value::parse(tester->executeWaitVerifyContent(park))["patchApplied"].getBool());
+        ASSERT_EQUAL(tester->executeWaitVerifyContentTable(query).at("state"), "PAUSED");
+
+        tester->executeWaitVerifyContent(enqueue);
+        ASSERT_EQUAL(tester->executeWaitVerifyContentTable(query).at("state"), "PAUSED");
+
+        SData enqueueBatch("CreateJobs");
+        enqueueBatch["jobs"] = JSON::Value::singleItemArray(JSON::Value({
+            {"name", name}, {"unique", true}, {"rerunIfDataChanged", true},
+            {"data", JSON::Value::parse(R"({"reportActivityWakeVersion":9,"agents":{"later":{"revision":"B"}}})")},
+        })).serialize();
+        tester->executeWaitVerifyContent(enqueueBatch);
+        ASSERT_EQUAL(tester->executeWaitVerifyContentTable(query).at("state"), "QUEUED");
+        const auto third = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        const auto finalData = JSON::Value::parse(third["expectedData"].getString());
+        ASSERT_EQUAL(finalData["agents"]["later"]["revision"].getString(), "B");
+        ASSERT_EQUAL(finalData["agentProgress"]["held-A"]["status"].getString(), "held");
+        tester->executeWaitVerifyContent(park, "409 Job attempt changed");
+
+        // Passing the current identifier cannot revive a job whose running window expired.
+        SData expire("Query");
+        expire["Query"] = "UPDATE jobs SET nextRun = DATETIME('now', '-1 second') WHERE jobID = " + SQ(jobID) + ";";
+        tester->executeWaitVerifyContent(expire);
+        park["jobAttempt"] = third["jobAttempt"].getString();
+        park["parkIfUnchanged"] = third["jobDataDigest"].getString();
+        tester->executeWaitVerifyContent(park, "409 Job attempt changed");
+        ASSERT_EQUAL(tester->executeWaitVerifyContentTable(query).at("state"), "RUNQUEUED");
+
+        // A root waiting for a child stays on the ordinary child-job path when new data arrives.
+        SData seedChild("Query");
+        const string pauseJob = "UPDATE jobs SET state = 'PAUSED' WHERE jobID = " + SQ(jobID) + ";";
+        seedChild["Query"] = pauseJob;
+        tester->executeWaitVerifyContent(seedChild);
+        enqueue["data"] = R"({"reportActivityWakeVersion":9})";
+        enqueue["repeat"] = "HOURLY";
+        tester->executeWaitVerifyContent(enqueue);
+        ASSERT_EQUAL(tester->executeWaitVerifyContentTable(query).at("state"), "QUEUED");
+
+        seedChild["Query"] = pauseJob;
+        tester->executeWaitVerifyContent(seedChild);
+        enqueue.erase("repeat");
+        seedChild["Query"] = "INSERT INTO jobs(created,jobID,state,name,nextRun,repeat,data,parentJobID) "
+            "SELECT created,NULL,'RUNNING','ordinary-child',nextRun,'','{}',jobID FROM jobs WHERE jobID = " + SQ(jobID) + ";";
+        tester->executeWaitVerifyContent(seedChild);
+        enqueue["data"] = R"({"reportActivityWakeVersion":10})";
+        tester->executeWaitVerifyContent(enqueue);
+        const auto rootWithChild = tester->executeWaitVerifyContentTable(query);
+        ASSERT_EQUAL(rootWithChild.at("state"), "PAUSED");
+        ASSERT_EQUAL(JSON::Value::parse(rootWithChild.at("data"))["reportActivityWakeVersion"].getInt(), 10);
     }
 
     void checkedRetryWithoutRemovalsKeepsPendingData()
