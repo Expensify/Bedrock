@@ -25,9 +25,10 @@ static const set<string> IGNORED_BEDROCK_JOB_DATA_KEYS = {
 
 static bool isJobMetadata(const string& key)
 {
-    return SIEquals(key, "mockRequest") ||
-        any_of(IGNORED_BEDROCK_JOB_DATA_KEYS.begin(), IGNORED_BEDROCK_JOB_DATA_KEYS.end(),
-               [&key](const string& metadataKey) { return SIEquals(key, metadataKey); });
+    const auto matchesKey = [&key](const string& metadataKey) {
+        return SIEquals(key, metadataKey);
+    };
+    return SIEquals(key, "mockRequest") || any_of(IGNORED_BEDROCK_JOB_DATA_KEYS.begin(), IGNORED_BEDROCK_JOB_DATA_KEYS.end(), matchesKey);
 }
 
 static void validateJobData(const string& data, const string& name = "Data")

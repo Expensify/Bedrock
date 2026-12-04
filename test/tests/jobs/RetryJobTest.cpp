@@ -447,9 +447,9 @@ struct RetryJobTest : tpunit::TestFixture
         retire["jobAttempt"] = runningJob["jobAttempt"].getString();
         const vector<JSON::Value> removals = {
             JSON::Value({{"object", "agents"}, {"key", "completed"},
-                         {"expectedSHA256", digests["agents"]["completed"]}}),
+                        {"expectedSHA256", digests["agents"]["completed"]}}),
             JSON::Value({{"object", "agentProgress"}, {"key", "receipt-A"},
-                         {"expectedSHA256", digests["agentProgress"]["receipt-A"]}}),
+                        {"expectedSHA256", digests["agentProgress"]["receipt-A"]}}),
         };
         retire.content = JSON::Value(removals).serialize();
         retire["jobAttempt"] = "superseded-attempt";
