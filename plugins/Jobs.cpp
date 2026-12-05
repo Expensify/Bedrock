@@ -1443,8 +1443,12 @@ void BedrockJobsCommand::process(SQLite& db)
 
             set<pair<string, string>> changedEntries;
             for (const auto& change : JSON::ConstArrayValue(changes)) {
-                if (!change.isObject() || !change.hasMember("expectedSHA256") ||
-                    change.size() != (change.hasMember("value") ? 4 : 3)) {
+                if (!change.isObject() || !change.hasMember("expectedSHA256")) {
+                    STHROW("402 Invalid job data patch");
+                }
+                const bool hasValue = change.hasMember("value");
+                const bool isMove = change.hasMember("moveFrom");
+                if ((hasValue && isMove) || change.size() != (hasValue || isMove ? 4 : 3)) {
                     STHROW("402 Invalid job data patch");
                 }
                 const string& objectName = change.getStringMemberWithDefault("object");
@@ -1454,6 +1458,26 @@ void BedrockJobsCommand::process(SQLite& db)
                     (!expectedSHA256.isNull() && (!expectedSHA256.isString() || expectedSHA256.getString().size() != 64)) ||
                     !changedEntries.emplace(objectName, entryKey).second) {
                     STHROW("402 Invalid job data patch");
+                }
+
+                if (isMove) {
+                    const auto& source = change["moveFrom"];
+                    if (!expectedSHA256.isNull() || !source.isObject() || source.size() != 3) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const string& sourceObject = source.getStringMemberWithDefault("object");
+                    const string& sourceKey = source.getStringMemberWithDefault("key");
+                    const string& sourceDigest = source.getStringMemberWithDefault("expectedSHA256");
+                    // Validate each touched entry once so later moves cannot depend on earlier writes.
+                    if (sourceObject.empty() || sourceKey.empty() || sourceDigest.size() != 64 ||
+                        isJobMetadata(sourceObject) || !changedEntries.emplace(sourceObject, sourceKey).second) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const auto& entries = savedData.getMemberWithDefault(sourceObject);
+                    if (!entries.isObject() || !entries.hasMember(sourceKey) ||
+                        SToHex(SHashSHA256(entries[sourceKey].serialize())) != sourceDigest) {
+                        patchApplied = false;
+                    }
                 }
 
                 const bool objectExists = savedData.hasMember(objectName);
@@ -1475,11 +1499,20 @@ void BedrockJobsCommand::process(SQLite& db)
                 for (const auto& change : JSON::ConstArrayValue(changes)) {
                     const string& objectName = change["object"].getString();
                     const string& entryKey = change["key"].getString();
-                    if (change.hasMember("value")) {
+                    if (change.hasMember("moveFrom") || change.hasMember("value")) {
                         if (!currentData.hasMember(objectName)) {
                             currentData[objectName] = JSON::Value(JSON::OBJECT);
                         }
-                        currentData[objectName][entryKey] = change["value"];
+                        if (change.hasMember("moveFrom")) {
+                            const auto& source = change["moveFrom"];
+                            auto& entries = currentData[source["object"].getString()];
+                            const string& sourceKey = source["key"].getString();
+                            JSON::Value original = move(entries[sourceKey]);
+                            entries.erase(sourceKey);
+                            currentData[objectName][entryKey] = move(original);
+                        } else {
+                            currentData[objectName][entryKey] = change["value"];
+                        }
                     } else if (currentData.hasMember(objectName)) {
                         currentData[objectName].erase(entryKey);
                     }

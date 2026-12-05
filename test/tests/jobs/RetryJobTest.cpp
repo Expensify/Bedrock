@@ -21,6 +21,7 @@ struct RetryJobTest : tpunit::TestFixture
                               TEST(RetryJobTest::retireOneEntryFromOversizedJob),
                               TEST(RetryJobTest::checkedRetryWithoutRemovalsKeepsPendingData),
                               TEST(RetryJobTest::parkedJobWakesOnlyForChangedData),
+                              TEST(RetryJobTest::archivesLargeCheckpointWithCheckedMove),
                               TEST(RetryJobTest::negativeDelay),
                               TEST(RetryJobTest::positiveDelay),
                               TEST(RetryJobTest::delayError),
@@ -636,6 +637,87 @@ struct RetryJobTest : tpunit::TestFixture
         const auto rootWithChild = tester->executeWaitVerifyContentTable(query);
         ASSERT_EQUAL(rootWithChild.at("state"), "PAUSED");
         ASSERT_EQUAL(JSON::Value::parse(rootWithChild.at("data"))["reportActivityWakeVersion"].getInt(), 10);
+    }
+
+    void archivesLargeCheckpointWithCheckedMove()
+    {
+        const string name = "checked-large-checkpoint-archive";
+        const JSON::Value checkpoint({{"revision", "A"}, {"data", string(1060000, 'x')}});
+        SData create("CreateJobs");
+        create["jobs"] = JSON::Value::singleItemArray(JSON::Value({
+            {"name", name}, {"unique", true}, {"rerunIfDataChanged", true},
+            {"data", JSON::Value({{"agentProgress", JSON::Value::object({{"runnable-A", checkpoint}, {"occupied", 1}})},
+                                 {"agents", JSON::Value::object({{"same-key", JSON::Value({{"revision", "A"}})}})}})},
+        })).serialize();
+        tester->executeWaitVerifyContent(create);
+
+        SData dequeue("GetJob");
+        dequeue["name"] = name;
+        dequeue["jobEntryDigestObjects"] = "agents,agentProgress";
+        const auto first = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        const string archiveDigest = first["jobEntryDigests"]["agentProgress"]["runnable-A"].getString();
+        ASSERT_EQUAL(archiveDigest, SToHex(SHashSHA256(checkpoint.serialize())));
+        ASSERT_TRUE(first["expectedData"].getString().size() > BedrockPlugin::MAX_SIZE_BLOB);
+
+        SData retry("RetryJobWithDataPatch");
+        retry["jobID"] = to_string(first["jobID"].getInt());
+        retry["jobAttempt"] = first["jobAttempt"].getString();
+        JSON::Value from({{"object", "agentProgress"}, {"key", "runnable-A"}, {"expectedSHA256", string(64, '0')}});
+        JSON::Value archive({{"object", "agentProgress"}, {"key", "archive-A"},
+                            {"expectedSHA256", JSON::Value()}, {"moveFrom", from}});
+        const JSON::Value hold({{"object", "agentProgress"}, {"key", "held-A"}, {"expectedSHA256", JSON::Value()},
+                               {"value", JSON::Value({{"status", "held"}})}});
+        retry.content = JSON::Value(vector<JSON::Value>{hold, archive}).serialize();
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retry))["patchApplied"].getBool());
+
+        const auto next = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        const auto current = JSON::Value::parse(next["expectedData"].getString());
+        ASSERT_TRUE(current["agentProgress"]["runnable-A"] == checkpoint);
+        ASSERT_FALSE(current["agentProgress"].hasMember("held-A"));
+        ASSERT_FALSE(current["agentProgress"].hasMember("archive-A"));
+
+        archive["moveFrom"]["expectedSHA256"] = archiveDigest;
+        retry.content = JSON::Value(vector<JSON::Value>{hold, archive}).serialize();
+        ASSERT_TRUE(retry.content.size() < 1024);
+        retry["jobAttempt"] = first["jobAttempt"].getString();
+        tester->executeWaitVerifyContent(retry, "409 Job attempt changed");
+        retry["jobAttempt"] = next["jobAttempt"].getString();
+        auto duplicateMove = archive;
+        duplicateMove["key"] = "duplicate-archive";
+        retry.content = JSON::Value(vector<JSON::Value>{archive, duplicateMove}).serialize();
+        tester->executeWaitVerifyContent(retry, "402 Invalid job data move");
+
+        SData enqueue("CreateJob");
+        enqueue["name"] = name;
+        enqueue["unique"] = "true";
+        enqueue["data"] = R"({"agents":{"same-key":{"revision":"B"}}})";
+        tester->executeWaitVerifyContent(enqueue);
+        const JSON::Value moveChangedAgent({{"object", "agentProgress"}, {"key", "archive-event"}, {"expectedSHA256", JSON::Value()},
+                                           {"moveFrom", JSON::Value({{"object", "agents"}, {"key", "same-key"},
+                                                                    {"expectedSHA256", first["jobEntryDigests"]["agents"]["same-key"]}})}});
+        retry.content = JSON::Value(vector<JSON::Value>{hold, archive, moveChangedAgent}).serialize();
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retry))["patchApplied"].getBool());
+        const auto afterArrival = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        retry["jobAttempt"] = afterArrival["jobAttempt"].getString();
+        auto occupiedArchive = archive;
+        occupiedArchive["key"] = "occupied";
+        retry.content = JSON::Value(vector<JSON::Value>{hold, occupiedArchive}).serialize();
+        ASSERT_FALSE(JSON::Value::parse(tester->executeWaitVerifyContent(retry))["patchApplied"].getBool());
+        const auto afterCollision = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        const auto unchanged = JSON::Value::parse(afterCollision["expectedData"].getString());
+        ASSERT_TRUE(unchanged["agentProgress"]["runnable-A"] == checkpoint);
+        ASSERT_FALSE(unchanged["agentProgress"].hasMember("held-A"));
+        ASSERT_FALSE(unchanged["agentProgress"].hasMember("archive-A"));
+        ASSERT_EQUAL(unchanged["agentProgress"]["occupied"].getInt(), 1);
+        retry["jobAttempt"] = afterCollision["jobAttempt"].getString();
+        retry.content = JSON::Value(vector<JSON::Value>{hold, archive}).serialize();
+        ASSERT_TRUE(JSON::Value::parse(tester->executeWaitVerifyContent(retry))["patchApplied"].getBool());
+        const auto dequeued = JSON::Value::parse(tester->executeWaitVerifyContent(dequeue));
+        const auto saved = JSON::Value::parse(dequeued["expectedData"].getString());
+        ASSERT_FALSE(saved["agentProgress"].hasMember("runnable-A"));
+        ASSERT_EQUAL(saved["agentProgress"]["held-A"]["status"].getString(), "held");
+        ASSERT_TRUE(saved["agentProgress"]["archive-A"] == checkpoint);
+        ASSERT_EQUAL(saved["agents"]["same-key"]["revision"].getString(), "B");
     }
 
     void checkedRetryWithoutRemovalsKeepsPendingData()
