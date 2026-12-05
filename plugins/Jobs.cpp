@@ -42,15 +42,23 @@ static void validateJobData(const string& data, const string& name = "Data")
     STHROW("402 " + name + " is not a valid JSON Object");
 }
 
+static JSON::Value callerJobData(const string& data)
+{
+    auto callerData = JSON::Value::parse(data);
+    for (const string& key : IGNORED_BEDROCK_JOB_DATA_KEYS) {
+        callerData.erase(key);
+    }
+    return callerData;
+}
+
 static bool callerDataEquals(const string& leftData, const string& rightData)
 {
-    JSON::Value left = JSON::Value::parse(leftData);
-    JSON::Value right = JSON::Value::parse(rightData);
-    for (const string& key : IGNORED_BEDROCK_JOB_DATA_KEYS) {
-        left.erase(key);
-        right.erase(key);
-    }
-    return left == right;
+    return callerJobData(leftData) == callerJobData(rightData);
+}
+
+static string callerJobDataDigest(const string& data)
+{
+    return SToHex(SHashSHA256(callerJobData(data).serialize()));
 }
 
 static bool membersEqual(const JSON::Value& left, const JSON::Value& right, const string& key)
@@ -875,8 +883,15 @@ void BedrockJobsCommand::process(SQLite& db)
                         "), '$._bedrockRerunIfDataChanged', JSON('true'))" :
                         "JSON_PATCH(data, " + safeData + ")";
 
+                    // Only opted-in root jobs can park. Wake them in the same write that merges new data.
+                    const string shouldWake = "state = 'PAUSED' AND parentJobID = 0 AND (" + updatedData + " != JSON(data) OR " +
+                        SQ(job["repeat"]) + " != '') AND NOT EXISTS(SELECT 1 FROM jobs WHERE parentJobID != 0 AND parentJobID = " + SQ(updateJobID) + ")";
+                    const string wakeParkedJob = existingRerunIfDataChanged ?
+                        "state = IIF(" + shouldWake + ", 'QUEUED', state), "
+                        "nextRun = IIF(" + shouldWake + ", MIN(nextRun, " + safeFirstRun + "), nextRun), " : "";
+
                     // Update the existing job.
-                    if (!db.writeIdempotent("UPDATE jobs SET "
+                    if (!db.writeIdempotent("UPDATE jobs SET " + wakeParkedJob +
                                              "repeat   = " + SQ(SToUpper(job["repeat"])) + ", " +
                                              "data     = " + updatedData + ", " +
                                              "priority = " + SQ(priority) + " " +
@@ -1180,6 +1195,9 @@ void BedrockJobsCommand::process(SQLite& db)
                     STHROW("502 Failed to save job attempt");
                 }
                 job["jobAttempt"] = attempt;
+                if (!digestObjects.empty()) {
+                    job["jobDataDigest"] = callerJobDataDigest(result[c][2]);
+                }
             }
             string jobResponse = SComposeJSONObject(job);
             if (job.count("jobAttempt") && !digestObjects.empty()) {
@@ -1383,6 +1401,13 @@ void BedrockJobsCommand::process(SQLite& db)
         if (delay < 0) {
             STHROW("402 Must specify a non-negative delay when retrying");
         }
+        const bool wantsToPark = request.isSet("parkIfUnchanged");
+        if (wantsToPark) {
+            BedrockPlugin::verifyAttributeSize(request, "parkIfUnchanged", 64, 64);
+            if (delay != 0) {
+                STHROW("402 Parking cannot have a retry delay");
+            }
+        }
         const string jobID = SQ(request.calc64("jobID"));
         const string now = SQ(SCURRENT_TIMESTAMP_MS());
         // Keep child-result cleanup on the standard retry path.
@@ -1391,7 +1416,7 @@ void BedrockJobsCommand::process(SQLite& db)
             " AND (state = 'RUNNING' OR (state = 'RUNQUEUED' AND nextRun > " + now + "))"
             " AND NOT EXISTS(SELECT 1 FROM jobs WHERE parentJobID != 0 AND parentJobID = " + jobID + ")";
         SQResult result;
-        if (!db.read("SELECT data FROM jobs" + activeJob + ";", result)) {
+        if (!db.read("SELECT data, repeat FROM jobs" + activeJob + ";", result)) {
             STHROW("502 Failed to read running job");
         }
         if (result.empty()) {
@@ -1405,40 +1430,109 @@ void BedrockJobsCommand::process(SQLite& db)
             STHROW("409 Job attempt changed");
         }
 
+        if (wantsToPark && !result[0][1].empty()) {
+            STHROW("405 Recurring jobs cannot be parked");
+        }
+        bool patchApplied = !wantsToPark || callerJobDataDigest(result[0][0]) == request["parkIfUnchanged"];
+
         try {
-            const auto removals = JSON::Value::parse(request.content);
-            if (!removals.isArray()) {
+            const auto changes = JSON::Value::parse(request.content);
+            if (!changes.isArray() || (wantsToPark && changes.size() != 0)) {
                 STHROW("402 Invalid job data patch");
             }
-            for (const auto& removal : JSON::ConstArrayValue(removals)) {
-                if (!removal.isObject() || removal.size() != 3) {
+
+            set<pair<string, string>> changedEntries;
+            for (const auto& change : JSON::ConstArrayValue(changes)) {
+                if (!change.isObject() || !change.hasMember("expectedSHA256")) {
                     STHROW("402 Invalid job data patch");
                 }
-                const string& objectName = removal.getStringMemberWithDefault("object");
-                const string& entryKey = removal.getStringMemberWithDefault("key");
-                const string& expectedSHA256 = removal.getStringMemberWithDefault("expectedSHA256");
-                if (objectName.empty() || entryKey.empty() || isJobMetadata(objectName) || expectedSHA256.size() != 64) {
+                const bool hasValue = change.hasMember("value");
+                const bool isMove = change.hasMember("moveFrom");
+                if ((hasValue && isMove) || change.size() != (hasValue || isMove ? 4 : 3)) {
+                    STHROW("402 Invalid job data patch");
+                }
+                const string& objectName = change.getStringMemberWithDefault("object");
+                const string& entryKey = change.getStringMemberWithDefault("key");
+                const auto& expectedSHA256 = change["expectedSHA256"];
+                if (objectName.empty() || entryKey.empty() || isJobMetadata(objectName) ||
+                    (!expectedSHA256.isNull() && (!expectedSHA256.isString() || expectedSHA256.getString().size() != 64)) ||
+                    !changedEntries.emplace(objectName, entryKey).second) {
                     STHROW("402 Invalid job data patch");
                 }
 
-                const auto& savedEntries = savedData.getMemberWithDefault(objectName);
-                if (!savedEntries.isObject() || !savedEntries.hasMember(entryKey) ||
-                    SToHex(SHashSHA256(savedEntries[entryKey].serialize())) != expectedSHA256) {
-                    STHROW("409 Job entry changed");
+                if (isMove) {
+                    const auto& source = change["moveFrom"];
+                    if (!expectedSHA256.isNull() || !source.isObject() || source.size() != 3) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const string& sourceObject = source.getStringMemberWithDefault("object");
+                    const string& sourceKey = source.getStringMemberWithDefault("key");
+                    const string& sourceDigest = source.getStringMemberWithDefault("expectedSHA256");
+                    // Validate each touched entry once so later moves cannot depend on earlier writes.
+                    if (sourceObject.empty() || sourceKey.empty() || sourceDigest.size() != 64 ||
+                        isJobMetadata(sourceObject) || !changedEntries.emplace(sourceObject, sourceKey).second) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const auto& entries = savedData.getMemberWithDefault(sourceObject);
+                    if (!entries.isObject() || !entries.hasMember(sourceKey) ||
+                        SToHex(SHashSHA256(entries[sourceKey].serialize())) != sourceDigest) {
+                        patchApplied = false;
+                    }
                 }
-                currentData[objectName].erase(entryKey);
+
+                const bool objectExists = savedData.hasMember(objectName);
+                const auto& savedEntries = savedData.getMemberWithDefault(objectName);
+                if (objectExists && !savedEntries.isObject()) {
+                    patchApplied = false;
+                    continue;
+                }
+                const bool entryExists = objectExists && savedEntries.hasMember(entryKey);
+                if (expectedSHA256.isNull() ? entryExists :
+                    !entryExists || SToHex(SHashSHA256(savedEntries[entryKey].serialize())) != expectedSHA256.getString()) {
+                    patchApplied = false;
+                    continue;
+                }
+            }
+
+            // Each precondition refers to the same stored snapshot.
+            if (patchApplied) {
+                for (const auto& change : JSON::ConstArrayValue(changes)) {
+                    const string& objectName = change["object"].getString();
+                    const string& entryKey = change["key"].getString();
+                    if (change.hasMember("moveFrom") || change.hasMember("value")) {
+                        if (!currentData.hasMember(objectName)) {
+                            currentData[objectName] = JSON::Value(JSON::OBJECT);
+                        }
+                        if (change.hasMember("moveFrom")) {
+                            const auto& source = change["moveFrom"];
+                            auto& entries = currentData[source["object"].getString()];
+                            const string& sourceKey = source["key"].getString();
+                            JSON::Value original = move(entries[sourceKey]);
+                            entries.erase(sourceKey);
+                            currentData[objectName][entryKey] = move(original);
+                        } else {
+                            currentData[objectName][entryKey] = change["value"];
+                        }
+                    } else if (currentData.hasMember(objectName)) {
+                        currentData[objectName].erase(entryKey);
+                    }
+                }
             }
         } catch (const JSON::Error&) {
             STHROW("402 Invalid job data patch");
         }
 
-        // Requeue the current job so a later arrival or wake can still run.
+        // End this attempt even when its data changed. The next worker receives the complete current job.
+        const bool shouldPark = wantsToPark && patchApplied;
+        const string nextRun = delay == 0 || !patchApplied ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
         currentData.erase("retryAfterCount");
-        const string nextRun = delay == 0 ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
-        if (!db.writeIdempotent("UPDATE jobs SET state = 'QUEUED', nextRun = " + nextRun +
-                                ", data = " + SQ(currentData.serialize()) + activeJob + ";")) {
+        // A worker that returned a checked disposition did not disappear, even if an enqueue changed its input.
+        const string dataUpdate = ", data = " + (patchApplied ? SQ(currentData.serialize()) : "JSON_REMOVE(data, '$.retryAfterCount')");
+        if (!db.writeIdempotent("UPDATE jobs SET state = " + SQ(shouldPark ? "PAUSED" : "QUEUED") +
+                                ", nextRun = " + nextRun + dataUpdate + activeJob + ";")) {
             STHROW("502 Failed to apply job data patch");
         }
+        response.content = JSON::Value({{"patchApplied", patchApplied}}).serialize();
         return;
     }
     // ----------------------------------------------------------------------
