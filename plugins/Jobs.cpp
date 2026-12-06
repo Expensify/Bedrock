@@ -718,7 +718,7 @@ void BedrockJobsCommand::process(SQLite& db)
             // If unique flag was passed and the job exist in the DB, then we can finish the command without escalating to
             // leader.
 
-            // These fields are owned exclusively by Bedrock. Callers cannot create or overwrite it.
+            // Bedrock ignores caller values for _bedrockRerunIfDataChanged and _bedrockJobAttempt.
             if (!job["data"].empty()) {
                 job["data"] = stripPrivateJobData(job["data"]);
             }
@@ -1173,7 +1173,8 @@ void BedrockJobsCommand::process(SQLite& db)
                 continue;
             }
             if (jobData.getBoolMemberWithDefault("_bedrockRerunIfDataChanged")) {
-                // A fresh attempt lets a checked write reject a worker that has already lost this job.
+                // GetJob and GetJobs give each new claim a fresh attempt.
+                // RetryJobWithDataPatch rejects the previous attempt when it checks the stored job.
                 const string attempt = "attempt-" + SRandom::randStr(24);
                 if (!db.writeIdempotent("UPDATE jobs SET data = JSON_SET(data, '$._bedrockJobAttempt', " +
                                         SQ(attempt) + ") WHERE jobID = " + SQ(job["jobID"]) + ";")) {
