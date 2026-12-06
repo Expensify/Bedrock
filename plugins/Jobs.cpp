@@ -1399,13 +1399,13 @@ void BedrockJobsCommand::process(SQLite& db)
             STHROW("409 Job attempt changed");
         }
 
-        JSON::Value currentData = JSON::Value::parse(result[0][0]);
-        const JSON::Value& savedData = currentData;
-        if (!savedData.getBoolMemberWithDefault("_bedrockRerunIfDataChanged") ||
-            savedData.getStringMemberWithDefault("_bedrockJobAttempt") != request["jobAttempt"]) {
+        auto expectedData = JSON::Value::parse(result[0][0]);
+        if (!expectedData.getBoolMemberWithDefault("_bedrockRerunIfDataChanged") ||
+            expectedData.getStringMemberWithDefault("_bedrockJobAttempt") != request["jobAttempt"]) {
             STHROW("409 Job attempt changed");
         }
 
+        vector<string> removalPaths;
         try {
             const auto removals = JSON::Value::parse(request.content);
             if (!removals.isArray()) {
@@ -1422,23 +1422,44 @@ void BedrockJobsCommand::process(SQLite& db)
                     STHROW("402 Invalid job data patch");
                 }
 
-                const auto& savedEntries = savedData.getMemberWithDefault(objectName);
+                const auto& savedEntries = expectedData.getMemberWithDefault(objectName);
                 if (!savedEntries.isObject() || !savedEntries.hasMember(entryKey) ||
                     SToHex(SHashSHA256(savedEntries[entryKey].serialize())) != expectedSHA256) {
                     STHROW("409 Job entry changed");
                 }
-                currentData[objectName].erase(entryKey);
+                removalPaths.emplace_back("$." + JSON::Value(objectName).serialize() + "." + JSON::Value(entryKey).serialize());
+                expectedData[objectName].erase(entryKey);
             }
         } catch (const JSON::Error&) {
             STHROW("402 Invalid job data patch");
         }
 
-        // Requeue the current job so a later arrival or wake can still run.
-        currentData.erase("retryAfterCount");
+        expectedData.erase("retryAfterCount");
+
+        // Apply removals to the stored data so retained job contents stay out of the replicated SQL.
+        const string dataUpdate = R"SQL((
+            WITH RECURSIVE removals(step, patchedData) AS (
+                SELECT 0, JSONB_REMOVE(data, '$.retryAfterCount')
+                UNION ALL
+                SELECT step + 1, JSONB_REMOVE(patchedData, JSON_EXTRACT(:paths, '$[' || step || ']'))
+                FROM removals
+                WHERE step < JSON_ARRAY_LENGTH(:paths)
+            )
+            SELECT JSON(patchedData)
+            FROM removals
+            WHERE step = JSON_ARRAY_LENGTH(:paths)
+        ))SQL";
         const string nextRun = delay == 0 ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
+        const map<string, SQLite::Parameter> params = {{":paths", SQLite::Parameter::text(JSON::Value(removalPaths).serialize())}};
+        SQResult updated;
         if (!db.writeIdempotent("UPDATE jobs SET state = 'QUEUED', nextRun = " + nextRun +
-                                ", data = " + SQ(currentData.serialize()) + activeJob + ";")) {
+                                ", data = " + dataUpdate + activeJob + " RETURNING data;", params, updated)) {
             STHROW("502 Failed to apply job data patch");
+        }
+
+        // Roll back if SQLite path lookup and the exact C++ member checks select different entries.
+        if (updated.empty() || !(JSON::Value::parse(updated[0][0]) == expectedData)) {
+            STHROW("409 Job entries could not be removed exactly");
         }
         return;
     }

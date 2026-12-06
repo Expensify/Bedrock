@@ -16,10 +16,9 @@ struct RetryJobTest : tpunit::TestFixture
                               TEST(RetryJobTest::removeFinishedAndCancelledChildren),
                               TEST(RetryJobTest::updateData),
                               TEST(RetryJobTest::rerunIfDataChangedThreeWayMerge),
-                              TEST(RetryJobTest::oversizedSnapshotRejectsCheckedRetry),
                               TEST(RetryJobTest::rerunJobGetsNewWorkerAttempt),
                               TEST(RetryJobTest::retireOneEntryFromOversizedJob),
-                              TEST(RetryJobTest::checkedRetryWithoutRemovalsKeepsPendingData),
+                              TEST(RetryJobTest::checkedRetryPreservesAmbiguousStoredMembers),
                               TEST(RetryJobTest::negativeDelay),
                               TEST(RetryJobTest::positiveDelay),
                               TEST(RetryJobTest::delayError),
@@ -309,49 +308,6 @@ struct RetryJobTest : tpunit::TestFixture
         ASSERT_TRUE(mergedData == JSON::Value::parse(expectedMergedData));
     }
 
-    void oversizedSnapshotRejectsCheckedRetry()
-    {
-        const string jobName = "oversized-legacy-queue";
-        JSON::Value agents = JSON::Value::object({});
-        const string comment(14900, 'a');
-        for (int index = 0; index < 80; ++index) {
-            agents[to_string(index)] = JSON::Value({{"revision", index}, {"comment", comment}});
-        }
-        const JSON::Value data({{"agents", move(agents)}, {"reportActivityWakeVersion", 7}});
-        ASSERT_TRUE(data.serialize().size() > BedrockPlugin::MAX_SIZE_BLOB);
-
-        SData create("CreateJobs");
-        create["jobs"] = JSON::Value::singleItemArray(JSON::Value({
-            {"name", jobName},
-            {"data", data},
-            {"unique", true},
-            {"rerunIfDataChanged", true},
-        })).serialize();
-        const auto created = JSON::Value::parse(tester->executeWaitVerifyContent(create));
-        ASSERT_EQUAL(created["jobIDs"].size(), 1);
-
-        SData getJob("GetJob");
-        getJob["name"] = jobName;
-        const auto claimed = JSON::Value::parse(tester->executeWaitVerifyContent(getJob));
-        const string expectedData = claimed["expectedData"].getString();
-        ASSERT_TRUE(expectedData.size() > BedrockPlugin::MAX_SIZE_BLOB);
-        ASSERT_TRUE(JSON::Value::parse(expectedData) == data);
-
-        SData retry("RetryJob");
-        retry["jobID"] = to_string(claimed["jobID"].getInt());
-        retry["expectedData"] = expectedData;
-        retry["data"] = R"({"agents":{},"reportActivityWakeVersion":7})";
-        tester->executeWaitVerifyContent(retry, "402 Malformed expectedData");
-
-        SData queryJob("QueryJob");
-        queryJob["jobID"] = retry["jobID"];
-        const auto saved = tester->executeWaitVerifyContentTable(queryJob);
-        ASSERT_EQUAL(saved.at("state"), "RUNNING");
-        const auto savedData = JSON::Value::parse(saved.at("data"));
-        ASSERT_TRUE(savedData["agents"] == data["agents"]);
-        ASSERT_EQUAL(savedData["reportActivityWakeVersion"].getInt(), 7);
-    }
-
     void rerunJobGetsNewWorkerAttempt()
     {
         const string jobName = "checked-queue-attempt";
@@ -403,15 +359,17 @@ struct RetryJobTest : tpunit::TestFixture
     void retireOneEntryFromOversizedJob()
     {
         const string jobName = "oversized-entry-retirement";
-        const JSON::Value completedEvent({{"revision", "A"}, {"comment", string(14900, 'a')}});
+        const string completedKey = "completed.\"event[0]";
+        const string privateMarker = "synthetic-original-job-content";
+        const JSON::Value completedEvent({{"revision", "A"}, {"comment", privateMarker + string(14900, 'a')}});
         const JSON::Value completedProgress({{"revision", "A"}, {"status", "complete"}});
-        JSON::Value agents = JSON::Value::object({{"completed", completedEvent}});
+        JSON::Value agents = JSON::Value::object({{completedKey, completedEvent}});
         for (int index = 0; index < 80; ++index) {
             agents["pending-" + to_string(index)] = completedEvent;
         }
         const JSON::Value data({
             {"agents", move(agents)},
-            {"agentProgress", JSON::Value::object({{"receipt-A", completedProgress}})},
+            {"agentProgress", JSON::Value::object({{"receipt-A", completedProgress}, {"saved-retry", JSON::Value({{"status", "retry"}})}})},
             {"reportActivityWakeVersion", 7},
         });
 
@@ -431,10 +389,22 @@ struct RetryJobTest : tpunit::TestFixture
         ASSERT_TRUE(runningJob["expectedData"].getString().size() > BedrockPlugin::MAX_SIZE_BLOB);
         ASSERT_TRUE(runningJob.hasMember("jobEntryDigests"));
         const auto& digests = runningJob["jobEntryDigests"];
-        ASSERT_EQUAL(digests["agents"]["completed"].getString(), SToHex(SHashSHA256(completedEvent.serialize())));
+        ASSERT_EQUAL(digests["agents"][completedKey].getString(), SToHex(SHashSHA256(completedEvent.serialize())));
         ASSERT_EQUAL(digests["agentProgress"]["receipt-A"].getString(), SToHex(SHashSHA256(completedProgress.serialize())));
         ASSERT_FALSE(digests.hasMember("reportActivityWakeVersion"));
         ASSERT_FALSE(digests.hasMember("_bedrockJobAttempt"));
+
+        const string jobID = to_string(runningJob["jobID"].getInt());
+        SData queryJob("QueryJob");
+        queryJob["jobID"] = jobID;
+        SData legacyRetry("RetryJob");
+        legacyRetry["jobID"] = jobID;
+        legacyRetry["expectedData"] = runningJob["expectedData"].getString();
+        legacyRetry["data"] = R"({"agents":{},"reportActivityWakeVersion":7})";
+        tester->executeWaitVerifyContent(legacyRetry, "402 Malformed expectedData");
+        const auto beforeEnqueue = tester->executeWaitVerifyContentTable(queryJob);
+        ASSERT_EQUAL(beforeEnqueue.at("state"), "RUNNING");
+        ASSERT_TRUE(JSON::Value::parse(beforeEnqueue.at("data")) == data);
 
         SData enqueue("CreateJob");
         enqueue["name"] = jobName;
@@ -443,19 +413,14 @@ struct RetryJobTest : tpunit::TestFixture
         tester->executeWaitVerifyContent(enqueue);
 
         SData retire("RetryJobWithDataPatch");
-        retire["jobID"] = to_string(runningJob["jobID"].getInt());
+        retire["jobID"] = jobID;
         retire["jobAttempt"] = runningJob["jobAttempt"].getString();
         const vector<JSON::Value> removals = {
-            JSON::Value({{"object", "agents"}, {"key", "completed"},
-                        {"expectedSHA256", digests["agents"]["completed"]}}),
+            JSON::Value({{"object", "agents"}, {"key", completedKey},
+                        {"expectedSHA256", digests["agents"][completedKey]}}),
             JSON::Value({{"object", "agentProgress"}, {"key", "receipt-A"},
                         {"expectedSHA256", digests["agentProgress"]["receipt-A"]}}),
         };
-        retire.content = JSON::Value(removals).serialize();
-        retire["jobAttempt"] = "superseded-attempt";
-        tester->executeWaitVerifyContent(retire, "409 Job attempt changed");
-
-        retire["jobAttempt"] = runningJob["jobAttempt"].getString();
         auto changedProgress = removals;
         changedProgress[1]["expectedSHA256"] = string(64, '0');
         retire.content = JSON::Value(changedProgress).serialize();
@@ -464,14 +429,16 @@ struct RetryJobTest : tpunit::TestFixture
         retire.content = JSON::Value(removals).serialize();
         tester->executeWaitVerifyContent(retire);
 
-        SData queryJob("QueryJob");
-        queryJob["jobID"] = retire["jobID"];
+        const string journalSql = tester->readDB("SELECT decompress(query) FROM journalEntries ORDER BY id DESC LIMIT 1;");
+        ASSERT_TRUE(SContains(journalSql, "UPDATE jobs SET state = 'QUEUED'"));
+        ASSERT_FALSE(SContains(journalSql, privateMarker));
+
         const auto saved = tester->executeWaitVerifyContentTable(queryJob);
         ASSERT_EQUAL(saved.at("state"), "QUEUED");
         const string savedDataText = saved.at("data");
         ASSERT_TRUE(savedDataText.size() > BedrockPlugin::MAX_SIZE_BLOB);
         const auto savedData = JSON::Value::parse(savedDataText);
-        ASSERT_FALSE(savedData["agents"].hasMember("completed"));
+        ASSERT_FALSE(savedData["agents"].hasMember(completedKey));
         ASSERT_FALSE(savedData["agentProgress"].hasMember("receipt-A"));
         ASSERT_TRUE(savedData["agents"]["pending-0"] == completedEvent);
         ASSERT_EQUAL(savedData["agents"]["later"]["revision"].getString(), "B");
@@ -479,6 +446,7 @@ struct RetryJobTest : tpunit::TestFixture
 
         const auto requeued = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
         const auto& nextAttempt = requeued["jobs"][0];
+        tester->executeWaitVerifyContent(retire, "409 Job attempt changed");
         enqueue["data"] = R"({"agents":{"pending-0":{"revision":"C"}},"reportActivityWakeVersion":9})";
         tester->executeWaitVerifyContent(enqueue);
 
@@ -495,36 +463,43 @@ struct RetryJobTest : tpunit::TestFixture
         const auto afterConflictData = JSON::Value::parse(afterConflict.at("data"));
         ASSERT_EQUAL(afterConflictData["agents"]["pending-0"]["revision"].getString(), "C");
         ASSERT_EQUAL(afterConflictData["reportActivityWakeVersion"].getInt(), 9);
+        ASSERT_EQUAL(afterConflictData["agentProgress"]["saved-retry"]["status"].getString(), "retry");
+
+        retire["delay"] = "30";
+        retire.content = "[]";
+        tester->executeWaitVerifyContent(retire);
+        const auto afterRetry = tester->executeWaitVerifyContentTable(queryJob);
+        ASSERT_EQUAL(afterRetry.at("state"), "QUEUED");
+        ASSERT_TRUE(JSON::Value::parse(afterRetry.at("data")) == afterConflictData);
+        ASSERT_EQUAL(tester->readDB("SELECT nextRun > DATETIME('now', '+20 seconds') FROM jobs WHERE jobID = " + SQ(jobID) + ";"), "1");
     }
 
-    void checkedRetryWithoutRemovalsKeepsPendingData()
+    void checkedRetryPreservesAmbiguousStoredMembers()
     {
-        const string jobName = "checked-retry-with-pending-data";
-        const string data = R"({"agents":{"pending":{"revision":"A"}},"agentProgress":{"saved":{"status":"retry"}},"reportActivityWakeVersion":8})";
         SData create("CreateJob");
-        create["name"] = jobName;
-        create["data"] = data;
-        create["unique"] = "true";
+        create["name"] = "checked-retry-exact-members";
         create["rerunIfDataChanged"] = "true";
+        create["data"] = R"({"agents":{"item":"first","item\u0000suffix":"second"}})";
         const string jobID = tester->executeWaitVerifyContentTable(create).at("jobID");
 
-        SData getJob("GetJob");
-        getJob["name"] = jobName;
-        const auto claimed = JSON::Value::parse(tester->executeWaitVerifyContent(getJob));
-
+        SData claim("GetJob");
+        claim["name"] = create["name"];
+        const auto running = JSON::Value::parse(tester->executeWaitVerifyContent(claim));
         SData retry("RetryJobWithDataPatch");
         retry["jobID"] = jobID;
-        retry["jobAttempt"] = claimed["jobAttempt"].getString();
-        retry["delay"] = "30";
-        retry.content = "[]";
-        tester->executeWaitVerifyContent(retry);
+        retry["jobAttempt"] = running["jobAttempt"].getString();
+        retry.content = JSON::Value::singleItemArray(JSON::Value({
+            {"object", "agents"},
+            {"key", string("item\0suffix", 11)},
+            {"expectedSHA256", SToHex(SHashSHA256(JSON::Value("second").serialize()))},
+        })).serialize();
 
-        SData queryJob("QueryJob");
-        queryJob["jobID"] = jobID;
-        const auto saved = tester->executeWaitVerifyContentTable(queryJob);
-        ASSERT_EQUAL(saved.at("state"), "QUEUED");
-        ASSERT_TRUE(JSON::Value::parse(saved.at("data")) == JSON::Value::parse(data));
-        ASSERT_EQUAL(tester->readDB("SELECT nextRun > DATETIME('now', '+20 seconds') FROM jobs WHERE jobID = " + SQ(jobID) + ";"), "1");
+        tester->executeWaitVerifyContent(retry, "409 Job entries could not be removed exactly");
+        SData query("QueryJob");
+        query["jobID"] = jobID;
+        const auto saved = tester->executeWaitVerifyContentTable(query);
+        ASSERT_EQUAL(saved.at("state"), "RUNNING");
+        ASSERT_TRUE(JSON::Value::parse(saved.at("data")) == JSON::Value::parse(create["data"]));
     }
 
     // Cannot retry with a negative delay
