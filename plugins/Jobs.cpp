@@ -1468,7 +1468,8 @@ void BedrockJobsCommand::process(SQLite& db)
                     const string& sourceObject = source.getStringMemberWithDefault("object");
                     const string& sourceKey = source.getStringMemberWithDefault("key");
                     const string& sourceDigest = source.getStringMemberWithDefault("expectedSHA256");
-                    // Validate each touched entry once so later moves cannot depend on earlier writes.
+
+                    // Reject a repeated entry so every move uses the same stored data.
                     if (sourceObject.empty() || sourceKey.empty() || sourceDigest.size() != 64 ||
                         isJobMetadata(sourceObject) || !changedEntries.emplace(sourceObject, sourceKey).second) {
                         STHROW("402 Invalid job data move");
@@ -1526,7 +1527,8 @@ void BedrockJobsCommand::process(SQLite& db)
         const bool shouldPark = wantsToPark && patchApplied;
         const string nextRun = delay == 0 || !patchApplied ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
         currentData.erase("retryAfterCount");
-        // A worker that returned a checked disposition did not disappear, even if an enqueue changed its input.
+
+        // A retry from the current worker resets the timeout count even when the data check fails.
         const string dataUpdate = ", data = " + (patchApplied ? SQ(currentData.serialize()) : "JSON_REMOVE(data, '$.retryAfterCount')");
         if (!db.writeIdempotent("UPDATE jobs SET state = " + SQ(shouldPark ? "PAUSED" : "QUEUED") +
                                 ", nextRun = " + nextRun + dataUpdate + activeJob + ";")) {

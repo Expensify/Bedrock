@@ -503,7 +503,8 @@ struct RetryJobTest : tpunit::TestFixture
 
         const auto afterEntryConflict = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
         retire["jobAttempt"] = afterEntryConflict["jobs"][0]["jobAttempt"].getString();
-        // The earlier run can save a completion checkpoint without overwriting the new event.
+
+        // The current attempt can save the earlier event's completion without overwriting the new event.
         const JSON::Value checkpoint({{"status", "complete"}, {"revision", "A"}});
         JSON::Value change({{"object", "agentProgress"}, {"key", "receipt-A"},
                            {"expectedSHA256", JSON::Value()}, {"value", checkpoint}});
@@ -522,7 +523,8 @@ struct RetryJobTest : tpunit::TestFixture
 
         const auto afterAbsenceConflict = JSON::Value::parse(tester->executeWaitVerifyContent(getJobs));
         retire["jobAttempt"] = afterAbsenceConflict["jobs"][0]["jobAttempt"].getString();
-        // The checkpoint cannot be removed if an entry was added under its queue key.
+
+        // Keep the checkpoint if another enqueue reused the event's key.
         enqueue["data"] = R"({"agents":{"completed":{"revision":"A"}},"reportActivityWakeVersion":10})";
         tester->executeWaitVerifyContent(enqueue);
         const vector<JSON::Value> orphanRetirement = {
