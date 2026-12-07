@@ -478,6 +478,7 @@ struct RetryJobTest : tpunit::TestFixture
     {
         SData create("CreateJob");
         create["name"] = "checked-retry-exact-members";
+        create["unique"] = "true";
         create["rerunIfDataChanged"] = "true";
         create["data"] = R"({"agents":{"item":"first","item\u0000suffix":"second"}})";
         const string jobID = tester->executeWaitVerifyContentTable(create).at("jobID");
