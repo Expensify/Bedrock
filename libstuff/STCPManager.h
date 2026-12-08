@@ -71,6 +71,10 @@ public:
         string sendBufferCopy();
         void setSendBuffer(const string& buffer);
 
+        // Whether prePoll should wait for a non-SSL socket to become writable. Sockets that hold data back until
+        // something else happens override this, so poll doesn't keep waking up for data they won't send yet.
+        virtual bool wantsToSend();
+
 protected:
         friend struct STCPManager;
 

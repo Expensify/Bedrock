@@ -19,6 +19,10 @@ public:
     virtual bool send(const string& buffer, size_t* bytesSentCount = nullptr) override;
     virtual bool recv() override;
 
+    // The request waits in the send buffer until the proxy accepts the CONNECT, so until then only the CONNECT
+    // itself needs the socket to be writable.
+    virtual bool wantsToSend() override;
+
     // True once the proxy has accepted the CONNECT and the tunnel to the target host is open. Until then, nothing has
     // been sent to the target host.
     bool tunnelEstablished() const;
