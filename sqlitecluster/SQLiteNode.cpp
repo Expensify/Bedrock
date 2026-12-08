@@ -1973,7 +1973,8 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
         if (sendAll) {
             SINFO("Sending all commits with synchronize message, from " << fromIndex << " to " << toIndex);
         } else {
-            toIndex = min(toIndex, fromIndex + 100); // 100 transactions at a time
+            static const uint64_t syncBatchSize = 8 * PARALLEL_REPLICATION_THREADS;
+            toIndex = min(targetCommit, peerCommitCount + syncBatchSize);
         }
         int resultCode = db.getCompressedCommits(fromIndex, toIndex, result, timeoutAfterUS);
         if (resultCode) {
