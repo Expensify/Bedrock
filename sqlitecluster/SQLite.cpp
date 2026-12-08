@@ -1647,7 +1647,7 @@ int SQLite::commit(uint64_t& journalCommitID, const string& description, const s
         logLastTransactionTiming(
             format("{} COMMIT {} complete in {}. Wrote {} pages. WAL file size is {} bytes. {} read queries attempted, {} write queries attempted, {} served from cache. Used journal {}.{}",
                 description,
-                SToStr(_sharedData.commitCount),
+                journalCommitID,
                 time,
                    (endPages - startPages),
                 sz,
