@@ -377,6 +377,8 @@ struct SQLiteNodeTest : tpunit::TestFixture
 
     void testAllBlankJournal()
     {
+        const uint64_t batchSize = 8 * SQLiteNode::PARALLEL_REPLICATION_THREADS;
+        const uint64_t lastID = 1 + batchSize + 1;
         {
             SQLite& db = dbPool->getBase();
             ASSERT_EQUAL(db.getCommitCount(), 1ull);
@@ -384,29 +386,39 @@ struct SQLiteNodeTest : tpunit::TestFixture
             SQLitePeer* peer = node.getPeerByName("peer1");
             node._changeState(SQLiteNodeState::SYNCHRONIZING);
             SData response("SYNCHRONIZE_RESPONSE");
-            response["NumCommits"] = "2";
-            for (int i = 2; i <= 3; ++i) {
+            response["NumCommits"] = to_string(batchSize + 1);
+            for (uint64_t i = 2; i <= lastID; ++i) {
                 SData commit("COMMIT");
                 commit["CommitIndex"] = to_string(i);
                 commit["Hash"] = "";
                 response.content += commit.serialize();
             }
             node._recvSynchronize(peer, response);
-            EXPECT_EQUAL(db.getCommitCount(), 3ull);
+            EXPECT_EQUAL(db.getCommitCount(), lastID);
             EXPECT_EQUAL(db.getCommitState().hashCommitID, 0ull);
             EXPECT_TRUE(db.getCommittedHash().empty());
-            peer->setCommit(2, "", 0);
+            peer->setCommit(1, "", 0);
             SData outgoing("SYNCHRONIZE_RESPONSE");
-            node._queueSynchronize(&node, peer, db, outgoing, true);
-            EXPECT_EQUAL(outgoing["NumCommits"], "1");
+            node._queueSynchronize(&node, peer, db, outgoing, false);
+            EXPECT_EQUAL(outgoing.calcU64("NumCommits"), batchSize);
             EXPECT_FALSE(outgoing.isSet("hashMismatchNumber"));
+            SData approval("SUBSCRIPTION_APPROVED");
+            node._queueSynchronize(&node, peer, db, approval, true);
+            EXPECT_EQUAL(approval.calcU64("NumCommits"), batchSize + 1);
+            peer->setCommit(1 + batchSize, "", 0);
+            SData remainder("SYNCHRONIZE_RESPONSE");
+            node._queueSynchronize(&node, peer, db, remainder, false);
+            EXPECT_EQUAL(remainder["NumCommits"], "1");
+            SData last;
+            ASSERT_GREATER_THAN(last.deserialize(remainder.content), 0);
+            EXPECT_EQUAL(last.calcU64("CommitIndex"), lastID);
             peer->setCommit(2, "nonblank hash", 2);
             SData mismatch("SYNCHRONIZE_RESPONSE");
             node._queueSynchronize(&node, peer, db, mismatch, true);
             EXPECT_TRUE(mismatch.isSet("hashMismatchNumber"));
         }
         restartDB();
-        EXPECT_EQUAL(dbPool->getBase().getCommitCount(), 3ull);
+        EXPECT_EQUAL(dbPool->getBase().getCommitCount(), lastID);
         EXPECT_EQUAL(dbPool->getBase().getCommitState().hashCommitID, 0ull);
         EXPECT_TRUE(dbPool->getBase().getCommittedHash().empty());
     }
