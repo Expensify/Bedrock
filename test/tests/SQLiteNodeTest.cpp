@@ -1108,3 +1108,170 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         EXPECT_EQUAL(db.read("SELECT MAX(cid) FROM hct_journal;"), to_string(commitCount));
     }
 } __SQLiteNodeJournalRollbackTest;
+
+struct SQLiteNodeBroadcastTest : tpunit::TestFixture
+{
+    SQLiteNodeBroadcastTest() : tpunit::TestFixture("SQLiteNodeBroadcast", TEST(SQLiteNodeBroadcastTest::subscribeWithGap))
+    {
+    }
+
+    struct Pause
+    {
+        promise<void> assigned;
+        promise<void> release;
+
+        static int trace(unsigned, void* ctx, void* statement, void*)
+        {
+            if (SIEquals(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)), "COMMIT")) {
+                auto& pause = *static_cast<Pause*>(ctx);
+                pause.assigned.set_value();
+                pause.release.get_future().wait_for(10s);
+            }
+            return 0;
+        }
+    };
+
+    static vector<SData> takeMessages(STCPManager::Socket& socket)
+    {
+        string wire = socket.sendBufferCopy();
+        socket.setSendBuffer("");
+        vector<SData> messages;
+        while (!wire.empty()) {
+            SData message;
+            const auto size = message.deserialize(wire);
+            SASSERT(size > 0);
+            wire.erase(0, size);
+            messages.push_back(move(message));
+        }
+        return messages;
+    }
+
+    void subscribeWithGap()
+    {
+        if (!getenv("BEDROCK_TEST_BROADCAST")) {
+            ASSERT_EQUAL(system(("BEDROCK_TEST_BROADCAST=1 /proc/" + to_string(getpid()) +
+                "/exe -only SQLiteNodeBroadcast -useNewOutput false").c_str()), 0);
+            return;
+        }
+        SQLite::hctreeExperimentalMode = true;
+        SQLite::parallelCommits = true;
+        BedrockTester sourceFiles({}, {}, 0, 0, 0, false), followerFiles({}, {}, 0, 0, 0, false);
+        auto sourcePool = make_shared<SQLitePool>(0, sourceFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+        auto walPool = make_shared<SQLitePool>(0, followerFiles.getArg("-db"), 1000, 5000, 0, 0, false);
+        TestServer server;
+        atomic<int> priority{1};
+        atomic<uint64_t> maxFrames{0};
+        SQLiteNode source(server, sourcePool, "source", "", "localhost:15555?nodeName=wal,localhost:16666?nodeName=joiner",
+                          priority, maxFrames, 1000000000, "1.0");
+        SQLiteNode wal(server, walPool, "wal", "", "localhost:17777?nodeName=source", priority, maxFrames, 1000000000, "1.0");
+        source._changeState(SQLiteNodeState::LEADING);
+        wal._changeState(SQLiteNodeState::SUBSCRIBING);
+        auto* leader = wal.getPeerByName("source");
+        leader->loggedIn = true;
+        wal._leadPeer = leader;
+        SQLite& replica = walPool->getBase();
+        auto* existing = source.getPeerByName("wal");
+        auto* joining = source.getPeerByName("joiner");
+        auto attach = [](SQLitePeer* peer) {
+            auto* socket = new STCPManager::Socket(-1, STCPManager::Socket::CONNECTED);
+            SASSERT(peer->setSocket(socket));
+            peer->loggedIn = true;
+            return socket;
+        };
+        auto* existingSocket = attach(existing);
+        auto* joiningSocket = attach(joining);
+        auto write = [](SQLite& db, const string& sql) {
+            SASSERT(db.beginTransaction());
+            SASSERT(db.writeUnmodified(sql));
+            SASSERT(db.prepare());
+            return db.commit();
+        };
+        SQLite& db = sourcePool->getBase();
+        SData subscribe = wal._addPeerHeaders(SData("SUBSCRIBE"));
+        ASSERT_EQUAL(write(db, "CREATE TABLE broadcast (v INTEGER PRIMARY KEY);"), SQLITE_OK);
+        source._sendOutstandingTransactions();
+        source._onMESSAGE(existing, subscribe);
+        auto messages = takeMessages(*existingSocket);
+        ASSERT_EQUAL(messages.size(), 1ul);
+        wal._onMESSAGE(leader, messages.front());
+        ASSERT_TRUE(wal.getState() == SQLiteNodeState::FOLLOWING);
+        const auto base = db.getCommitCount();
+        ASSERT_EQUAL(replica.getCommitCount(), base);
+
+        Pause pause;
+        auto first = async(launch::async, [&]() {
+            SQLite writer(db);
+            sqlite3_trace_v2(writer.getDBHandle(), SQLITE_TRACE_PROFILE, Pause::trace, &pause);
+            return write(writer, "INSERT INTO broadcast VALUES (1);");
+        });
+        ASSERT_TRUE(pause.assigned.get_future().wait_for(5s) == future_status::ready);
+        ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (2);"), SQLITE_OK);
+        source._sendOutstandingTransactions();
+        messages = takeMessages(*existingSocket);
+        ASSERT_EQUAL(messages.size(), 1ul);
+        ASSERT_EQUAL(messages.front().calcU64("ID"), base + 2);
+        EXPECT_EQUAL(messages.front().calcU64("CommitCount"), base);
+        wal._onMESSAGE(leader, messages.front());
+        EXPECT_EQUAL(replica.getCommitCount(), base);
+
+        source._onMESSAGE(joining, subscribe);
+        ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (3);"), SQLITE_OK);
+        source._sendOutstandingTransactions();
+        EXPECT_TRUE(joiningSocket->sendBufferEmpty());
+        EXPECT_FALSE(joining->subscribed);
+        pause.release.set_value();
+        ASSERT_EQUAL(first.get(), SQLITE_OK);
+        source._sendOutstandingTransactions();
+
+        messages = takeMessages(*joiningSocket);
+        ASSERT_EQUAL(messages.size(), 2ul);
+        EXPECT_EQUAL(messages[0].methodLine, "SUBSCRIPTION_APPROVED");
+        EXPECT_EQUAL(messages[0].calcU64("NumCommits"), base + 2 - subscribe.calcU64("CommitCount"));
+        SData entry;
+        for (auto cid = subscribe.calcU64("CommitCount") + 1; cid <= base + 2; ++cid) {
+            const auto size = entry.deserialize(messages[0].content);
+            ASSERT_TRUE(size > 0);
+            EXPECT_EQUAL(entry.calcU64("CommitIndex"), cid);
+            messages[0].content.erase(0, size);
+        }
+        EXPECT_TRUE(messages[0].content.empty());
+        EXPECT_EQUAL(messages[1].methodLine, "TRANSACTION");
+        EXPECT_EQUAL(messages[1].calcU64("ID"), base + 3);
+        EXPECT_TRUE(joining->subscribed);
+
+        // The joiner drained the approval but lost the connection before applying the buffered live transaction.
+        source._onDisconnect(joining);
+        joining->reset();
+        joiningSocket = attach(joining);
+        uint64_t hashID;
+        string hash;
+        db.getLastNonBlankCommit(base + 2, hashID, hash);
+        subscribe["CommitCount"] = to_string(base + 2);
+        subscribe["HashCommitID"] = to_string(hashID);
+        subscribe["Hash"] = hash;
+        source._onMESSAGE(joining, subscribe);
+        messages = takeMessages(*joiningSocket);
+        ASSERT_EQUAL(messages.size(), 1ul);
+        EXPECT_EQUAL(messages[0].methodLine, "SUBSCRIPTION_APPROVED");
+        EXPECT_EQUAL(messages[0].calcU64("NumCommits"), 1ull);
+        ASSERT_GREATER_THAN(entry.deserialize(messages[0].content), 0);
+        EXPECT_EQUAL(entry.calcU64("CommitIndex"), base + 3);
+
+        messages = takeMessages(*existingSocket);
+        ASSERT_EQUAL(messages.size(), 2ul);
+        EXPECT_EQUAL(messages[0].calcU64("ID"), base + 3);
+        EXPECT_EQUAL(messages[1].calcU64("ID"), base + 1);
+        for (auto& message : messages) {
+            wal._onMESSAGE(leader, message);
+        }
+        {
+            unique_lock lock(wal._replicateMutex);
+            ASSERT_TRUE(wal._replicateCV.wait_for(lock, 5s, [&]() {
+                return wal._replicateQueue.empty();
+            }));
+        }
+        EXPECT_EQUAL(replica.getCommitCount(), base + 3);
+        EXPECT_EQUAL(replica.getCommittedHash(), db.getCommittedHash());
+        EXPECT_EQUAL(replica.read("SELECT COUNT(*) FROM broadcast;"), "3");
+    }
+} __SQLiteNodeBroadcastTest;

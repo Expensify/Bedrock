@@ -63,6 +63,7 @@ class SQLiteNode : public STCPManager {
     // This exists to expose internal state to a test harness. It is not used otherwise.
     friend struct SQLiteNodeTest;
     friend struct SQLiteNodeJournalRollbackTest;
+    friend struct SQLiteNodeBroadcastTest;
     friend class SQLiteNodeTester;
 
 public:
@@ -194,7 +195,8 @@ private:
 
     static const vector<SQLitePeer*> _initPeers(const string& peerList);
 
-    struct PendingSubscription {
+    struct PendingSubscription
+    {
         SQLite::CommitState from;
         uint64_t through;
         uint64_t deadline;
