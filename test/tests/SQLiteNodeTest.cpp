@@ -463,6 +463,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                 ASSERT_TRUE(size > 0);
                 content.erase(0, size);
                 EXPECT_EQUAL(commit.calcU64("CommitIndex"), anchor.commitCount + i);
+                EXPECT_EQUAL(commit.calcU64("Snapshot"), anchor.commitCount + i - 1);
                 EXPECT_TRUE(commit.isSet("Hash"));
                 EXPECT_TRUE(commit["Hash"].empty());
                 EXPECT_TRUE(commit.content.empty());
@@ -1108,3 +1109,114 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         EXPECT_EQUAL(db.read("SELECT MAX(cid) FROM hct_journal;"), to_string(commitCount));
     }
 } __SQLiteNodeJournalRollbackTest;
+
+struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
+{
+    SQLiteNodeSyncReplayTest() : tpunit::TestFixture("SQLiteNodeSyncReplay", TEST(SQLiteNodeSyncReplayTest::parallelCatchUp))
+    {
+    }
+
+    static int pauseFirstInsert(unsigned, void* context, void* statement, void*)
+    {
+        if (SStartsWith(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)), "INSERT INTO slow")) {
+            static_cast<shared_future<void>*>(context)->wait_for(10s);
+        }
+        return 0;
+    }
+
+    void parallelCatchUp()
+    {
+        // Isolate the process-wide experimental journal setting from other fixtures.
+        if (!getenv("BEDROCK_TEST_SYNC_REPLAY")) {
+            ASSERT_EQUAL(system(("BEDROCK_TEST_SYNC_REPLAY=1 /proc/" + to_string(getpid()) +
+                "/exe -only SQLiteNodeSyncReplay -useNewOutput false").c_str()), 0);
+            return;
+        }
+        BedrockTester sourceFiles({}, {}, 0, 0, 0, false), followerFiles({}, {}, 0, 0, 0, false);
+        uint64_t migrationID;
+        {
+            SQLitePool legacy(0, sourceFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+            SQLite& db = legacy.getBase();
+            for (const string sql : {"CREATE TABLE migrated (v INTEGER);", "INSERT INTO migrated VALUES (7);"}) {
+                ASSERT_TRUE(db.beginTransaction());
+                ASSERT_TRUE(db.writeUnmodified(sql));
+                ASSERT_TRUE(db.prepare());
+                ASSERT_EQUAL(db.commit(), SQLITE_OK);
+            }
+            migrationID = db.getCommitCount();
+        }
+        SQLite::hctreeExperimentalMode = true;
+        auto sourcePool = make_shared<SQLitePool>(0, sourceFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+        auto followerPool = make_shared<SQLitePool>(0, followerFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+        TestServer server;
+        atomic<int> priority{1};
+        atomic<uint64_t> maxFrames{0};
+        const string peers = "localhost:15555?nodeName=peer";
+        promise<void> release;
+        auto resume = release.get_future().share();
+        SQLiteNode source(server, sourcePool, "source", "", peers, priority, maxFrames, 1000000000, "1.0");
+        SQLiteNode follower(server, followerPool, "follower", "", peers, priority, maxFrames, 1000000000, "1.0");
+        source._changeState(SQLiteNodeState::LEADING);
+        follower._changeState(SQLiteNodeState::SYNCHRONIZING);
+        SQLite& db = sourcePool->getBase();
+        SQLite& replica = followerPool->getBase();
+        for (const string sql : {"CREATE TABLE slow (v INTEGER); CREATE TABLE fast (v INTEGER);", "INSERT INTO slow VALUES (1);",
+                                 "INSERT INTO fast VALUES (2);", "UPDATE slow SET v = v + 10;"}) {
+            ASSERT_TRUE(db.beginTransaction());
+            ASSERT_TRUE(db.writeUnmodified(sql));
+            ASSERT_TRUE(db.prepare());
+            ASSERT_EQUAL(db.commit(), SQLITE_OK);
+        }
+        const auto dependent = db.getCommitCount();
+        const auto independent = dependent - 1;
+        source._sendOutstandingTransactions();
+        auto* peer = source.getPeerByName("peer");
+        peer->setCommit(replica.getCommitCount(), "", 0);
+        SData batch("SYNCHRONIZE_RESPONSE");
+        source._queueSynchronize(&source, peer, db, batch, false);
+        ASSERT_EQUAL(batch.calcU64("NumCommits"), dependent - replica.getCommitCount());
+        SData entry;
+        size_t offset = 0;
+        for (uint64_t cid = replica.getCommitCount() + 1; cid <= dependent; ++cid) {
+            const int size = entry.deserialize(batch.content.data() + offset, batch.content.size() - offset);
+            ASSERT_GREATER_THAN(size, 0);
+            offset += size;
+            EXPECT_EQUAL(entry.calcU64("CommitIndex"), cid);
+            if (cid <= migrationID) {
+                EXPECT_EQUAL(entry.calcU64("Snapshot"), cid - 1);
+            } else {
+                EXPECT_TRUE(entry.calcU64("Snapshot") >= migrationID);
+            }
+        }
+
+        // Install the pause on every worker handle, independent of which worker picks up the INSERT.
+        vector<size_t> handles;
+        for (size_t i = 0; i < SQLiteNode::PARALLEL_REPLICATION_THREADS; ++i) {
+            const auto index = followerPool->getIndex();
+            handles.push_back(index);
+            sqlite3_trace_v2(followerPool->initializeIndex(index).getDBHandle(), SQLITE_TRACE_STMT, pauseFirstInsert, &resume);
+        }
+        for (const auto index : handles) {
+            followerPool->returnToPool(index);
+        }
+        auto replay = async(launch::async, [&]() {
+            follower._recvSynchronize(follower.getPeerByName("peer"), batch);
+        });
+        {
+            unique_lock lock(follower._replicateMutex);
+            const bool finishedAhead = follower._replicateCV.wait_for(lock, 5s, [&]() {
+                return follower._inFlightCommitIDs.contains(independent - 1) && replica.getCommit(independent);
+            });
+            EXPECT_TRUE(finishedAhead);
+            EXPECT_EQUAL(replica.getCommitCount(), independent - 2);
+            EXPECT_FALSE(replica.getCommit(dependent));
+        }
+        release.set_value();
+        replay.get();
+        EXPECT_EQUAL(replica.getCommitCount(), dependent);
+        EXPECT_EQUAL(replica.getCommittedHash(), db.getCommittedHash());
+        EXPECT_EQUAL(replica.read("SELECT v FROM migrated;"), "7");
+        EXPECT_EQUAL(replica.read("SELECT v FROM slow;"), "11");
+        EXPECT_EQUAL(replica.read("SELECT v FROM fast;"), "2");
+    }
+} __SQLiteNodeSyncReplayTest;
