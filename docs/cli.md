@@ -31,7 +31,7 @@ To see a full list of Bedrock's configuration options, just run `bedrock -?` on 
 	-queryLog       <filename>  Set the query log filename (default 'queryLog.csv', SIGUSR2/SIGQUIT to enable/disable)
 	-maxJournalSize <#commits>  Number of commits to retainin the historical journal (default 1000000)
 	-hctreeExperimentalMode        Enable HC-Tree journal commits for both leaders and followers
-	-parallelCommits               Allow concurrent leader commits and advertise native snapshot dependencies for live HC-Tree replication (default: off)
+	-parallelCommits               Enable concurrent leader commits, native live dependencies, and parallel follower catch-up on experimental HC-Tree nodes (default: off)
 
 	Quick Start Tips:
 	-----------------

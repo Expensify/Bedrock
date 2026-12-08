@@ -223,7 +223,9 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         return _replicateQueue.end();
     }
     const SQLite::CommitID contiguous = _db.getCommitCount();
-    if (!_db.isExperimentalHCTree()) {
+    const auto state = _state.load();
+    const bool catchingUp = state == SQLiteNodeState::SYNCHRONIZING || state == SQLiteNodeState::SUBSCRIBING;
+    if (!_db.isExperimentalHCTree() || (catchingUp && !SQLite::parallelCommits)) {
         const auto first = _replicateQueue.begin();
         if (!_inFlightCommitIDs.empty() || first == _replicateQueue.end()) {
             return _replicateQueue.end();
