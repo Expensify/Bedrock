@@ -2169,9 +2169,16 @@ void SQLite::SharedData::initializeCommitState(const CommitState& state)
 
 void SQLite::SharedData::recordCommit(CommitID id, const string& hash)
 {
-    CommitID contiguous = commitCount;
-    SASSERT(id > contiguous);
-    SASSERT(_outOfOrderCommits.emplace(id, hash).second);
+    SASSERT(id > commitCount);
+    if (id != commitCount + 1) {
+        SASSERT(_outOfOrderCommits.emplace(id, hash).second);
+        return;
+    }
+    CommitID contiguous = id;
+    if (!hash.empty()) {
+        hashCommitID = id;
+        lastCommittedHash = hash;
+    }
     auto next = _outOfOrderCommits.begin();
     while (next != _outOfOrderCommits.end() && next->first == contiguous + 1) {
         contiguous = next->first;
