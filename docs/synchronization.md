@@ -30,7 +30,7 @@ Bedrock's primary feature is its ability to seamlessly synchronize data between 
 
    Live transactions are accepted only from the selected leader. Any duplicate commit ID, including an ID at or below the contiguous commit count, is discarded and treated as a fork from the sender, even if its hash matches. Pending IDs stay reserved until contiguous progress covers them, including while applying or completed beyond a gap; duplicate handling does not compare GUIDs or read the journal. When abandoning a replication session, the node drains its workers and rolls the native journal back to the contiguous prefix.
 
-   Synchronization and subscription catch-up batches remain ordered. Their commits use the same worker threads, but they do not yet run in parallel.
+   Synchronization and subscription catch-up batches are sent in commit ID order. Experimental HC-Tree followers can replay independent entries within each batch in parallel using the stored snapshot dependencies. Legacy journal entries are replayed sequentially, including the transaction at the migration boundary. The follower finishes the whole batch before moving on.
 
 9. The cost of not waiting is that the leader can "race ahead" of the cluster: if it crashes with commits that haven't reached anyone else, those commits are lost.  A cluster is therefore only as durable as the leader's ability to hand its commits off before it dies.  There is no per-transaction way to ask for a stronger guarantee.
 
