@@ -181,6 +181,11 @@ void BedrockCommand::_waitForHTTPSRequests()
             if (transaction->reconnectAt) {
                 maxWaitUs = min(maxWaitUs, transaction->reconnectAt > now ? transaction->reconnectAt - now : 0);
             }
+
+            // Don't sleep past a pending request's deadline either, so `postPoll` times it out when it's due.
+            if (transaction->s && !transaction->response && transaction->timeoutAt) {
+                maxWaitUs = min(maxWaitUs, transaction->timeoutAt > now ? transaction->timeoutAt - now : 0);
+            }
             requestIt++;
         }
 
