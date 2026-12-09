@@ -223,7 +223,9 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         return _replicateQueue.end();
     }
     const SQLite::CommitID contiguous = _db.getCommitCount();
-    if (!_db.isExperimentalHCTree()) {
+    const auto state = _state.load();
+    const bool catchingUp = state == SQLiteNodeState::SYNCHRONIZING || state == SQLiteNodeState::SUBSCRIBING;
+    if (!_db.isExperimentalHCTree() || (catchingUp && !SQLite::parallelCommits)) {
         const auto first = _replicateQueue.begin();
         if (!_inFlightCommitIDs.empty() || first == _replicateQueue.end()) {
             return _replicateQueue.end();
@@ -1973,7 +1975,8 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
         if (sendAll) {
             SINFO("Sending all commits with synchronize message, from " << fromIndex << " to " << toIndex);
         } else {
-            toIndex = min(toIndex, fromIndex + 100); // 100 transactions at a time
+            static const uint64_t syncBatchSize = 8 * PARALLEL_REPLICATION_THREADS;
+            toIndex = min(targetCommit, peerCommitCount + syncBatchSize);
         }
         int resultCode = db.getCompressedCommits(fromIndex, toIndex, result, timeoutAfterUS);
         if (resultCode) {
@@ -1993,12 +1996,13 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
         response["NumCommits"] = SToStr(result.size());
         for (size_t c = 0; c < result.size(); ++c) {
             // Queue the result
-            SASSERT(result[c].size() == 2);
+            const auto& row = result[c];
+            SASSERT(row.size() == 3);
             SData commit("COMMIT");
             commit["CommitIndex"] = SToStr(peerCommitCount + c + 1);
-            commit["Snapshot"] = SToStr(peerCommitCount + c);
-            commit["Hash"] = result[c][0];
-            commit.content = result[c][1];
+            commit["Snapshot"] = row["snapshot"];
+            commit["Hash"] = row["hash"];
+            commit.content = row["query"];
             response.content += commit.serialize();
         }
     }
