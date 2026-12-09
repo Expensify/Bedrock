@@ -590,14 +590,14 @@ string SQLite::_getJournalQuery(const vector<string>& journalNames, const list<s
     return query;
 }
 
-string SQLite::_getHCTreeJournalQuery(bool includeSnapshot)
+string SQLite::_getHCTreeJournalQuery(const string& snapshotExpression)
 {
     // Initial and failed leader commits have no prefix and are exposed as blank entries.
     static const string query = format("SELECT cid AS id, "
                   "CASE WHEN length(CAST(query AS BLOB)) >= {0} THEN substr(CAST(query AS BLOB), {1}) ELSE X'' END AS query, "
                   "CASE WHEN length(CAST(query AS BLOB)) >= {0} THEN CAST(substr(CAST(query AS BLOB), 1, {2}) AS TEXT) ELSE '' END AS hash",
                   HCTREE_JOURNAL_HASH_BYTES + 1, HCTREE_JOURNAL_HASH_BYTES + 2, HCTREE_JOURNAL_HASH_BYTES);
-    return query + (includeSnapshot ? ", snapshot FROM hct_journal" : " FROM hct_journal");
+    return query + (snapshotExpression.empty() ? "" : ", " + snapshotExpression + " AS snapshot") + " FROM hct_journal";
 }
 
 string SQLite::_getJournalEntriesQuery(uint64_t fromIndex, uint64_t toIndex) const
@@ -611,8 +611,13 @@ string SQLite::_getJournalEntriesQuery(uint64_t fromIndex, uint64_t toIndex) con
         }
     }
     if (experimentalHCTree && (!toIndex || toIndex >= _sharedData.hctMinID)) {
-        // if toIndex is above the min entry in the HC-Tree journal, we will add the HC-Tree journal to out list of source tables.
-        sources.push_back(_getHCTreeJournalQuery(true) + " WHERE cid >= " + SQ(fromIndex) +
+        string snapshot = "COALESCE(snapshot, cid - 1)";
+        if (!_journalNames.empty()) {
+            // The migration copies the last legacy commit into the first native row without a dependency.
+            // Finish replaying it before allowing later native entries to overlap.
+            snapshot = "MAX(" + snapshot + ", MIN(cid - 1, " + SQ(_sharedData.hctMinID) + "))";
+        }
+        sources.push_back(_getHCTreeJournalQuery(snapshot) + " WHERE cid >= " + SQ(fromIndex) +
                           (toIndex ? " AND cid <= " + SQ(toIndex) : ""));
     }
     // If sources is empty, it implies that the caller is asking for journal entries that we don't have. In this case, we return
@@ -1820,16 +1825,10 @@ int SQLite::getCompressedCommits(uint64_t fromIndex, uint64_t toIndex, SQResult&
 {
     // Look up all the queries within that range. Returns raw query data which may be compressed.
     SASSERTWARN(fromIndex >= 1 && (!toIndex || fromIndex <= toIndex));
-    // The first native row of a migrated database can contain a legacy transaction with no recorded dependency.
-    // Finish replaying that row and its legacy predecessors before allowing independent native commits to overlap.
-    string snapshot = "COALESCE(snapshot, id - 1)";
-    if (isExperimentalHCTree() && !_journalNames.empty()) {
-        snapshot = "MAX(" + snapshot + ", MIN(id - 1, " + SQ(_sharedData.hctMinID) + "))";
-    }
     const string entriesQuery = isExperimentalHCTree() ? _getJournalEntriesQuery(fromIndex, toIndex) :
         _getJournalQuery(_journalNames, {"SELECT id, hash, query, id - 1 AS snapshot FROM", "WHERE id >= " + SQ(fromIndex) +
                                          (toIndex ? " AND id <= " + SQ(toIndex) : "")});
-    string query = "SELECT hash, query, " + snapshot + " AS snapshot FROM (" + entriesQuery + ") ORDER BY id";
+    string query = "SELECT hash, query, snapshot FROM (" + entriesQuery + ") ORDER BY id";
     SDEBUG("Getting commits #" << fromIndex << "-" << toIndex);
     if (timeoutLimitUS) {
         setTimeout(timeoutLimitUS);

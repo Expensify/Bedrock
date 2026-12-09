@@ -639,7 +639,7 @@ private:
     // Builds a UNION across legacy journals, inserting each table name between query parts.
     // Set append when the table name belongs at the end, e.g. {"SELECT MAX(id) FROM"}.
     static string _getJournalQuery(const vector<string>& journalNames, const list<string>& queryParts, bool append = false);
-    static string _getHCTreeJournalQuery(bool includeSnapshot = false);
+    static string _getHCTreeJournalQuery(const string& snapshotExpression = "");
     string _getJournalEntriesQuery(uint64_t fromIndex, uint64_t toIndex) const;
     string _getLastNonBlankQuery(uint64_t index, bool legacy, bool hct) const;
     void retireLegacyJournal(size_t journalTableIndex);
