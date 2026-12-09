@@ -990,7 +990,9 @@ bool BedrockServer::_wouldCrash(const unique_ptr<BedrockCommand>& command)
 
     // If this command crashed with more than one set of identifying values, it means
     // we've already crashed more than one node. Let's fully block this command in that case.
-    if (commandIt->second.size() > 1) {
+    // The upgrade is exempt: its version identifies the crashing code exactly, and crash entries from several bad
+    // builds must not block the build we roll back to.
+    if (commandIt->second.size() > 1 && !dynamic_cast<BedrockServerUpgradeCommand*>(command.get())) {
         return true;
     }
 
@@ -2015,22 +2017,27 @@ void BedrockServer::_control(unique_ptr<BedrockCommand>& command)
     }
 }
 
-SData BedrockServer::BedrockServerUpgradeCommand::_buildRequest()
+SData BedrockServer::BedrockServerUpgradeCommand::_buildRequest(const string& version)
 {
     SData request("UpgradeDB");
 
     // Nobody is waiting on a response to this, the sync thread learns that it finished from `destructionCallback`.
     request["Connection"] = "forget";
+    request["version"] = version;
 
     return request;
 }
 
 BedrockServer::BedrockServerUpgradeCommand::BedrockServerUpgradeCommand(BedrockServer& server)
-    : BedrockCommand(SQLiteCommand(_buildRequest()), nullptr), _server(server)
+    : BedrockCommand(SQLiteCommand(_buildRequest(server.getVersion())), nullptr), _server(server)
 {
     // Schema changes run in an exclusive transaction, which otherwise gets the five second budget that any command
     // not named in `-synchronousCommands` gets. Take the twenty seconds those commands get instead.
     isSynchronous = true;
+
+    // The upgrade code depends on the build, so a crash should only block builds with the same version. Rolling back
+    // to the previous build must still be able to upgrade, or a new leader can never serve requests.
+    crashIdentifyingValues.insert("version");
 }
 
 bool BedrockServer::BedrockServerUpgradeCommand::peek(SQLite& db)
