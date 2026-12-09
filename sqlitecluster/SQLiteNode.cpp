@@ -1996,12 +1996,13 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
         response["NumCommits"] = SToStr(result.size());
         for (size_t c = 0; c < result.size(); ++c) {
             // Queue the result
-            SASSERT(result[c].size() == 3);
+            const auto& row = result[c];
+            SASSERT(row.size() == 3);
             SData commit("COMMIT");
             commit["CommitIndex"] = SToStr(peerCommitCount + c + 1);
-            commit["Snapshot"] = result[c]["snapshot"];
-            commit["Hash"] = result[c][0];
-            commit.content = result[c][1];
+            commit["Snapshot"] = row["snapshot"];
+            commit["Hash"] = row["hash"];
+            commit.content = row["query"];
             response.content += commit.serialize();
         }
     }
