@@ -1,6 +1,7 @@
 #include <libstuff/JSON/Utils.h>
 #include <arpa/inet.h>
 #include <cstring>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <libstuff/libstuff.h>
@@ -76,6 +77,7 @@ struct LibStuff : tpunit::TestFixture
                                      TEST(LibStuff::testReadRejectsWrites),
                                      TEST(LibStuff::testInterruptedWriteAllowsNonDeterministicReads),
                                      TEST(LibStuff::testOpenWaitsForDatabaseLock),
+                                     TEST(LibStuff::testTerminationWhileWaitingForDatabaseLockExitsCleanly),
                                      TEST(LibStuff::SRedactSensitiveValuesTest),
                                      TEST(LibStuff::SComposeHTTPTest),
                                      TEST(LibStuff::testEncodeDecodeURIComponent),
@@ -1654,6 +1656,50 @@ struct LibStuff : tpunit::TestFixture
         // Then the handle waits for the lock instead of aborting, and reads the existing data
         ASSERT_GREATER_THAN_EQUAL(elapsedMS, 3000);
         ASSERT_EQUAL(db.read("SELECT value FROM testTable WHERE id = 1;"), "value1");
+    }
+
+    void testTerminationWhileWaitingForDatabaseLockExitsCleanly()
+    {
+        // Given a server whose WAL2 database another connection holds an exclusive lock on
+        BedrockTester tester({}, {}, 0, 0, 0, false);
+        const string filename = tester.getArg("-db");
+        {
+            SQLite db(filename, 1000, 1000, 1);
+        }
+        sqlite3* lockingDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM sqlite_master;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        // And the server is retrying its first read. It opens the control port just before it starts opening the
+        // database, and its first read fails right away.
+        tester.startServerInBackground();
+        const uint64_t controlPortDeadline = STimeNow() + 30'000'000;
+        int controlSocket = -1;
+        while (controlSocket == -1 && STimeNow() < controlPortDeadline) {
+            controlSocket = S_socket(tester.getArg("-controlPort"), true, false, true);
+            if (controlSocket == -1) {
+                usleep(100'000);
+            }
+        }
+        if (controlSocket != -1) {
+            S_close(&controlSocket);
+        }
+        this_thread::sleep_for(chrono::seconds(1));
+        int status = 0;
+        const bool isWaiting = waitpid(tester.getPID(), &status, WNOHANG) == 0;
+
+        // When it receives SIGTERM while the lock is still held
+        if (isWaiting) {
+            kill(tester.getPID(), SIGTERM);
+        }
+        const bool didExit = isWaiting && tester.waitForExit(status, 30'000'000);
+        sqlite3_close_v2(lockingDB);
+
+        // Then it exits normally instead of aborting
+        ASSERT_TRUE(isWaiting);
+        ASSERT_TRUE(didExit);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQUAL(WEXITSTATUS(status), 0);
     }
 
     void SRedactSensitiveValuesTest()

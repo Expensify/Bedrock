@@ -209,7 +209,7 @@ bool SQLite::validateDBFormat(const string& filename, bool hctree)
     return hctree;
 }
 
-sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree)
+sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree, bool isInitialConnection)
 {
     sqlite3* db;
     string completeFilename = filename;
@@ -229,9 +229,10 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
         didOpen = result == SQLITE_OK;
 
         // Opening a WAL2 database doesn't lock it, but reading it does. When a previous process closes its last
-        // connection, it holds an exclusive lock while it checkpoints the WAL, so read the schema here to wait for that
-        // lock too.
-        if (didOpen) {
+        // connection, it holds an exclusive lock while it checkpoints the WAL, so the initial connection reads the
+        // schema here to wait for that lock too. Copied connections open while the initial connection holds its shared
+        // lock, which keeps any other process from taking an exclusive one.
+        if (didOpen && isInitialConnection && !hctree) {
             result = sqlite3_exec(db, "SELECT 1 FROM sqlite_master LIMIT 1", nullptr, nullptr, nullptr);
         }
         if (result != SQLITE_BUSY || elapsedSeconds >= maxRetrySeconds) {
@@ -251,6 +252,9 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
         // period.
         if (STerminationSignalCount()) {
             SINFO("Received termination signal while waiting for the database lock, exiting.");
+
+            // Exiting destroys the global signal thread, which aborts the process if that thread is still joinable.
+            SStopSignalThread();
             exit(0);
         }
         sleep(retryIntervalSeconds);
@@ -472,7 +476,7 @@ SQLite::SQLite(const string& filename, int cacheSize, int maxJournalSize,
     _filename(initializeFilename(filename)),
     _maxJournalSize(maxJournalSize),
     _hctree(validateDBFormat(_filename, hctree)),
-    _db(initializeDB(_filename, mmapSizeGB, _hctree)),
+    _db(initializeDB(_filename, mmapSizeGB, _hctree, true)),
     _journalNames(initializeJournal(_db, minJournalTables, _hctree)),
     // Note that it's significant that _sharedData is initialized after _hctree, _db, and _journalNames.
     // initializeSharedData is a member function, and it will operate on these member variables. If they are not set when it's called,
@@ -496,7 +500,7 @@ SQLite::SQLite(const SQLite& from) :
     _filename(from._filename),
     _maxJournalSize(from._maxJournalSize),
     _hctree(from._hctree),
-    _db(initializeDB(_filename, from._mmapSizeGB, false)), // Create a *new* DB handle from the same filename, don't copy the existing handle.
+    _db(initializeDB(_filename, from._mmapSizeGB, false, false)), // Create a *new* DB handle from the same filename, don't copy the existing handle.
     _journalNames(from._journalNames),
     _sharedData(from._sharedData),
     _transactionTimer("transaction timer"),
