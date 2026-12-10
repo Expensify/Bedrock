@@ -8,6 +8,7 @@
 #include <libstuff/SHTTPResponseParser.h>
 #include <libstuff/SQResult.h>
 #include <libstuff/SRandom.h>
+#include <libstuff/SThread.h>
 #include <sqlitecluster/SQLite.h>
 #include <test/lib/BedrockTester.h>
 
@@ -74,6 +75,7 @@ struct LibStuff : tpunit::TestFixture
                                      TEST(LibStuff::testSQueryBoundParameterInjections),
                                      TEST(LibStuff::testReadRejectsWrites),
                                      TEST(LibStuff::testInterruptedWriteAllowsNonDeterministicReads),
+                                     TEST(LibStuff::testOpenWaitsForDatabaseLock),
                                      TEST(LibStuff::SRedactSensitiveValuesTest),
                                      TEST(LibStuff::SComposeHTTPTest),
                                      TEST(LibStuff::testEncodeDecodeURIComponent),
@@ -1613,6 +1615,45 @@ struct LibStuff : tpunit::TestFixture
 
         // Then the read is allowed, since it is not a write
         ASSERT_TRUE(readSucceeded);
+    }
+
+    void testOpenWaitsForDatabaseLock()
+    {
+        // Given an existing WAL2 database
+        TempDBFile dbFile;
+        {
+            SQLite db(dbFile.filename, 1000, 1000, 1);
+            db.beginTransaction(SQLite::TRANSACTION_TYPE::EXCLUSIVE);
+            db.write("CREATE TABLE testTable(id INTEGER PRIMARY KEY, value TEXT);");
+            db.write("INSERT INTO testTable VALUES(1, 'value1');");
+            db.prepare();
+            db.commit();
+        }
+
+        // And a connection that holds an exclusive lock on it, like a previous process does while its last connection
+        // checkpoints the WAL on close, so other connections can't read it
+        sqlite3* lockingDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(dbFile.filename, &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM testTable;", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3* blockedDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(dbFile.filename, &blockedDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(blockedDB, "SELECT COUNT(*) FROM testTable;", nullptr, nullptr, nullptr), SQLITE_BUSY);
+        sqlite3_close_v2(blockedDB);
+
+        // When a new handle opens the database while the lock is held for longer than a single query retries on its own
+        const auto start = chrono::steady_clock::now();
+        auto [releaseThread, releaseResult] = SThread([lockingDB]() {
+            this_thread::sleep_for(chrono::seconds(3));
+            sqlite3_close_v2(lockingDB);
+        });
+        SQLite db(dbFile.filename, 1000, 1000, 1);
+        const int64_t elapsedMS = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
+        releaseThread.join();
+        releaseResult.get();
+
+        // Then the handle waits for the lock instead of aborting, and reads the existing data
+        ASSERT_GREATER_THAN_EQUAL(elapsedMS, 3000);
+        ASSERT_EQUAL(db.read("SELECT value FROM testTable WHERE id = 1;"), "value1");
     }
 
     void SRedactSensitiveValuesTest()

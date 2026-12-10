@@ -222,14 +222,28 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
     static constexpr int retryIntervalSeconds = 5;
     static constexpr int maxRetrySeconds = 15 * 60;
     int result;
+    bool didOpen = false;
     int elapsedSeconds = 0;
     while (true) {
         result = sqlite3_open_v2(completeFilename.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, NULL);
+        didOpen = result == SQLITE_OK;
+
+        // Opening a WAL2 database doesn't lock it, but reading it does. When a previous process closes its last
+        // connection, it holds an exclusive lock while it checkpoints the WAL, so read the schema here to wait for that
+        // lock too.
+        if (didOpen) {
+            result = sqlite3_exec(db, "SELECT 1 FROM sqlite_master LIMIT 1", nullptr, nullptr, nullptr);
+        }
         if (result != SQLITE_BUSY || elapsedSeconds >= maxRetrySeconds) {
             break;
         }
-        SWARN("sqlite3_open_v2 returned SQLITE_BUSY opening '" << filename << "' (database locked), retrying in "
-              << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
+        if (didOpen) {
+            SINFO("Reading '" << filename << "' returned SQLITE_BUSY (database locked), retrying in "
+                  << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
+        } else {
+            SWARN("sqlite3_open_v2 returned SQLITE_BUSY opening '" << filename << "' (database locked), retrying in "
+                  << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
+        }
         sqlite3_close_v2(db);
 
         // Termination signals are blocked and recorded by the signal thread, and nothing inspects them until after the
@@ -242,7 +256,9 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
         sleep(retryIntervalSeconds);
         elapsedSeconds += retryIntervalSeconds;
     }
-    if (result) {
+    if (result && didOpen) {
+        SERROR("Reading '" << filename << "' returned " << result << ", Extended error code: " << sqlite3_extended_errcode(db));
+    } else if (result) {
         SERROR("sqlite3_open_v2 returned " << result << ", Extended error code: " << sqlite3_extended_errcode(db));
     }
 
