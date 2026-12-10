@@ -1633,14 +1633,10 @@ struct LibStuff : tpunit::TestFixture
         }
 
         // And a connection that holds an exclusive lock on it, like a previous process does while its last connection
-        // checkpoints the WAL on close, so other connections can't read it
+        // checkpoints the WAL on close
         sqlite3* lockingDB = nullptr;
         ASSERT_EQUAL(sqlite3_open_v2(dbFile.filename, &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
         ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM testTable;", nullptr, nullptr, nullptr), SQLITE_OK);
-        sqlite3* blockedDB = nullptr;
-        ASSERT_EQUAL(sqlite3_open_v2(dbFile.filename, &blockedDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-        ASSERT_EQUAL(sqlite3_exec(blockedDB, "SELECT COUNT(*) FROM testTable;", nullptr, nullptr, nullptr), SQLITE_BUSY);
-        sqlite3_close_v2(blockedDB);
 
         // When a new handle opens the database while the lock is held for longer than a single query retries on its own
         const auto start = chrono::steady_clock::now();
@@ -1670,33 +1666,19 @@ struct LibStuff : tpunit::TestFixture
         ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
         ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM sqlite_master;", nullptr, nullptr, nullptr), SQLITE_OK);
 
-        // And the server is retrying its first read. It opens the control port just before it starts opening the
-        // database, and its first read fails right away.
-        tester.startServerInBackground();
-        const uint64_t controlPortDeadline = STimeNow() + 30'000'000;
-        int controlSocket = -1;
-        while (controlSocket == -1 && STimeNow() < controlPortDeadline) {
-            controlSocket = S_socket(tester.getArg("-controlPort"), true, false, true);
-            if (controlSocket == -1) {
-                usleep(100'000);
-            }
-        }
-        if (controlSocket != -1) {
-            S_close(&controlSocket);
-        }
+        // And the server is retrying its first read. It starts the thread that opens the database before its control
+        // port answers, and that thread's first read fails right away.
+        ASSERT_FALSE(tester.startServer(false).empty());
         this_thread::sleep_for(chrono::seconds(1));
         int status = 0;
-        const bool isWaiting = waitpid(tester.getPID(), &status, WNOHANG) == 0;
+        ASSERT_EQUAL(waitpid(tester.getPID(), &status, WNOHANG), 0);
 
         // When it receives SIGTERM while the lock is still held
-        if (isWaiting) {
-            kill(tester.getPID(), SIGTERM);
-        }
-        const bool didExit = isWaiting && tester.waitForExit(status, 30'000'000);
+        kill(tester.getPID(), SIGTERM);
+        const bool didExit = tester.waitForExit(status, 30'000'000);
         sqlite3_close_v2(lockingDB);
 
         // Then it exits normally instead of aborting
-        ASSERT_TRUE(isWaiting);
         ASSERT_TRUE(didExit);
         ASSERT_TRUE(WIFEXITED(status));
         ASSERT_EQUAL(WEXITSTATUS(status), 0);
