@@ -377,6 +377,8 @@ struct SQLiteNodeTest : tpunit::TestFixture
 
     void testAllBlankJournal()
     {
+        const uint64_t batchSize = 8 * SQLiteNode::PARALLEL_REPLICATION_THREADS;
+        const uint64_t lastID = 1 + batchSize + 1;
         {
             SQLite& db = dbPool->getBase();
             ASSERT_EQUAL(db.getCommitCount(), 1ull);
@@ -384,29 +386,39 @@ struct SQLiteNodeTest : tpunit::TestFixture
             SQLitePeer* peer = node.getPeerByName("peer1");
             node._changeState(SQLiteNodeState::SYNCHRONIZING);
             SData response("SYNCHRONIZE_RESPONSE");
-            response["NumCommits"] = "2";
-            for (int i = 2; i <= 3; ++i) {
+            response["NumCommits"] = to_string(batchSize + 1);
+            for (uint64_t i = 2; i <= lastID; ++i) {
                 SData commit("COMMIT");
                 commit["CommitIndex"] = to_string(i);
                 commit["Hash"] = "";
                 response.content += commit.serialize();
             }
             node._recvSynchronize(peer, response);
-            EXPECT_EQUAL(db.getCommitCount(), 3ull);
+            EXPECT_EQUAL(db.getCommitCount(), lastID);
             EXPECT_EQUAL(db.getCommitState().hashCommitID, 0ull);
             EXPECT_TRUE(db.getCommittedHash().empty());
-            peer->setCommit(2, "", 0);
+            peer->setCommit(1, "", 0);
             SData outgoing("SYNCHRONIZE_RESPONSE");
-            node._queueSynchronize(&node, peer, db, outgoing, true);
-            EXPECT_EQUAL(outgoing["NumCommits"], "1");
+            node._queueSynchronize(&node, peer, db, outgoing, false);
+            EXPECT_EQUAL(outgoing.calcU64("NumCommits"), batchSize);
             EXPECT_FALSE(outgoing.isSet("hashMismatchNumber"));
+            SData approval("SUBSCRIPTION_APPROVED");
+            node._queueSynchronize(&node, peer, db, approval, true);
+            EXPECT_EQUAL(approval.calcU64("NumCommits"), batchSize + 1);
+            peer->setCommit(1 + batchSize, "", 0);
+            SData remainder("SYNCHRONIZE_RESPONSE");
+            node._queueSynchronize(&node, peer, db, remainder, false);
+            EXPECT_EQUAL(remainder["NumCommits"], "1");
+            SData last;
+            ASSERT_GREATER_THAN(last.deserialize(remainder.content), 0);
+            EXPECT_EQUAL(last.calcU64("CommitIndex"), lastID);
             peer->setCommit(2, "nonblank hash", 2);
             SData mismatch("SYNCHRONIZE_RESPONSE");
             node._queueSynchronize(&node, peer, db, mismatch, true);
             EXPECT_TRUE(mismatch.isSet("hashMismatchNumber"));
         }
         restartDB();
-        EXPECT_EQUAL(dbPool->getBase().getCommitCount(), 3ull);
+        EXPECT_EQUAL(dbPool->getBase().getCommitCount(), lastID);
         EXPECT_EQUAL(dbPool->getBase().getCommitState().hashCommitID, 0ull);
         EXPECT_TRUE(dbPool->getBase().getCommittedHash().empty());
     }
@@ -463,6 +475,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                 ASSERT_TRUE(size > 0);
                 content.erase(0, size);
                 EXPECT_EQUAL(commit.calcU64("CommitIndex"), anchor.commitCount + i);
+                EXPECT_EQUAL(commit.calcU64("Snapshot"), anchor.commitCount + i - 1);
                 EXPECT_TRUE(commit.isSet("Hash"));
                 EXPECT_TRUE(commit["Hash"].empty());
                 EXPECT_TRUE(commit.content.empty());
@@ -1108,3 +1121,148 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         EXPECT_EQUAL(db.read("SELECT MAX(cid) FROM hct_journal;"), to_string(commitCount));
     }
 } __SQLiteNodeJournalRollbackTest;
+
+struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
+{
+    SQLiteNodeSyncReplayTest() : tpunit::TestFixture("SQLiteNodeSyncReplay", TEST(SQLiteNodeSyncReplayTest::parallelCatchUp))
+    {
+    }
+
+    static int pauseFirstInsert(unsigned, void* context, void* statement, void*)
+    {
+        if (SStartsWith(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)), "INSERT INTO slow")) {
+            static_cast<shared_future<void>*>(context)->wait_for(10s);
+        }
+        return 0;
+    }
+
+    void parallelCatchUp()
+    {
+        // Isolate the process-wide experimental journal setting from other fixtures.
+        if (!getenv("BEDROCK_TEST_SYNC_REPLAY")) {
+            ASSERT_EQUAL(system(("BEDROCK_TEST_SYNC_REPLAY=1 /proc/" + to_string(getpid()) +
+                "/exe -only SQLiteNodeSyncReplay -useNewOutput false").c_str()), 0);
+            return;
+        }
+        BedrockTester sourceFiles({}, {}, 0, 0, 0, false);
+        uint64_t migrationID;
+        {
+            SQLitePool legacy(0, sourceFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+            SQLite& db = legacy.getBase();
+            for (const string sql : {"CREATE TABLE migrated (v INTEGER);", "INSERT INTO migrated VALUES (7);"}) {
+                ASSERT_TRUE(db.beginTransaction());
+                ASSERT_TRUE(db.writeUnmodified(sql));
+                ASSERT_TRUE(db.prepare());
+                ASSERT_EQUAL(db.commit(), SQLITE_OK);
+            }
+            migrationID = db.getCommitCount();
+        }
+        SQLite::hctreeExperimentalMode = true;
+        auto sourcePool = make_shared<SQLitePool>(0, sourceFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+        TestServer server;
+        atomic<int> priority{1};
+        atomic<uint64_t> maxFrames{0};
+        const string peers = "localhost:15555?nodeName=peer";
+        SQLiteNode source(server, sourcePool, "source", "", peers, priority, maxFrames, 1000000000, "1.0");
+        source._changeState(SQLiteNodeState::LEADING);
+        SQLite& db = sourcePool->getBase();
+        for (const string sql : {"CREATE TABLE slow (v INTEGER); CREATE TABLE fast (v INTEGER);", "INSERT INTO slow VALUES (1);",
+                                 "INSERT INTO fast VALUES (2);", "UPDATE slow SET v = v + 10;"}) {
+            ASSERT_TRUE(db.beginTransaction());
+            ASSERT_TRUE(db.writeUnmodified(sql));
+            ASSERT_TRUE(db.prepare());
+            ASSERT_EQUAL(db.commit(), SQLITE_OK);
+        }
+        const auto dependent = db.getCommitCount();
+        const auto independent = dependent - 1;
+        source._sendOutstandingTransactions();
+        auto* peer = source.getPeerByName("peer");
+        const uint64_t initialID = 1;
+        peer->setCommit(initialID, "", 0);
+        SData batch("SYNCHRONIZE_RESPONSE");
+        source._queueSynchronize(&source, peer, db, batch, false);
+        ASSERT_EQUAL(batch.calcU64("NumCommits"), dependent - initialID);
+        SData entry;
+        size_t offset = 0;
+        string independentSnapshot;
+        for (uint64_t cid = initialID + 1; cid <= dependent; ++cid) {
+            const int size = entry.deserialize(batch.content.data() + offset, batch.content.size() - offset);
+            ASSERT_GREATER_THAN(size, 0);
+            offset += size;
+            EXPECT_EQUAL(entry.calcU64("CommitIndex"), cid);
+            if (cid <= migrationID) {
+                EXPECT_EQUAL(entry.calcU64("Snapshot"), cid - 1);
+            } else {
+                EXPECT_TRUE(entry.calcU64("Snapshot") >= migrationID);
+            }
+            if (cid == independent) {
+                EXPECT_TRUE(entry.calcU64("Snapshot") < cid - 1);
+                independentSnapshot = entry["Snapshot"];
+            }
+        }
+
+        for (auto state : {SQLiteNodeState::SYNCHRONIZING, SQLiteNodeState::SUBSCRIBING}) {
+            batch.methodLine = state == SQLiteNodeState::SYNCHRONIZING ? "SYNCHRONIZE_RESPONSE" : "SUBSCRIPTION_APPROVED";
+            for (bool parallel : {false, true}) {
+                SQLite::parallelCommits = parallel;
+                checkReplay(batch, state, parallel, dependent, db.getCommittedHash(), independentSnapshot);
+            }
+        }
+    }
+
+    void checkReplay(const SData& batch, SQLiteNodeState state, bool parallel, uint64_t dependent, const string& expectedHash,
+                     const string& independentSnapshot)
+    {
+        BedrockTester followerFiles({}, {}, 0, 0, 0, false);
+        auto followerPool = make_shared<SQLitePool>(0, followerFiles.getArg("-db"), 1000, 5000, 0, 0, true);
+        TestServer server;
+        atomic<int> priority{1};
+        atomic<uint64_t> maxFrames{0};
+        promise<void> release;
+        auto resume = release.get_future().share();
+        SQLiteNode follower(server, followerPool, "follower", "", "localhost:15555?nodeName=peer", priority, maxFrames, 1000000000, "1.0");
+        follower._changeState(state);
+        SQLite& replica = followerPool->getBase();
+        const auto independent = dependent - 1;
+        // Install the pause on every worker handle, independent of which worker picks up the INSERT.
+        vector<size_t> handles;
+        for (size_t i = 0; i < SQLiteNode::PARALLEL_REPLICATION_THREADS; ++i) {
+            const auto index = followerPool->getIndex();
+            handles.push_back(index);
+            sqlite3_trace_v2(followerPool->initializeIndex(index).getDBHandle(), SQLITE_TRACE_STMT, pauseFirstInsert, &resume);
+        }
+        for (const auto index : handles) {
+            followerPool->returnToPool(index);
+        }
+        auto replay = async(launch::async, [&]() {
+            follower._recvSynchronize(follower.getPeerByName("peer"), batch);
+        });
+        {
+            unique_lock lock(follower._replicateMutex);
+            const bool batchPending = follower._replicateCV.wait_for(lock, 5s, [&]() {
+                return follower._inFlightCommitIDs.contains(independent - 1) && follower._replicateQueue.contains(dependent);
+            });
+            EXPECT_TRUE(batchPending);
+            if (parallel) {
+                const bool finishedAhead = follower._replicateCV.wait_for(lock, 5s, [&]() {
+                    return replica.getCommit(independent);
+                });
+                EXPECT_TRUE(finishedAhead);
+            } else {
+                EXPECT_TRUE(follower._nextReplication() == follower._replicateQueue.end());
+                EXPECT_FALSE(follower._inFlightCommitIDs.contains(independent));
+                EXPECT_FALSE(replica.getCommit(independent));
+            }
+            EXPECT_EQUAL(replica.getCommitCount(), independent - 2);
+            EXPECT_FALSE(replica.getCommit(dependent));
+        }
+        release.set_value();
+        replay.get();
+        EXPECT_EQUAL(replica.getCommitCount(), dependent);
+        EXPECT_EQUAL(replica.getCommittedHash(), expectedHash);
+        EXPECT_EQUAL(replica.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(independent)), independentSnapshot);
+        EXPECT_EQUAL(replica.read("SELECT v FROM migrated;"), "7");
+        EXPECT_EQUAL(replica.read("SELECT v FROM slow;"), "11");
+        EXPECT_EQUAL(replica.read("SELECT v FROM fast;"), "2");
+    }
+} __SQLiteNodeSyncReplayTest;

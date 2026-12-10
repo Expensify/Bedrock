@@ -86,6 +86,7 @@ static atomic<shared_ptr<const set<string>>> PARAMS_WHITELIST{
         "totalElapsed",
         "totalTransactionElapsed",
         "userID",
+        "version",
         "what",
         "writeElapsed",
     })

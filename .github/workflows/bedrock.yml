@@ -3,7 +3,7 @@ on:
   pull_request:
     types: [opened, synchronize]
   release:
-    types: [prereleased, published]
+    types: [published]
 concurrency:
   group: "${{ github.ref }}"
   cancel-in-progress: true

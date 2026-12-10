@@ -124,6 +124,7 @@ struct SSLTest : tpunit::TestFixture
                               TEST(SSLTest::streamingResponseTest),
                               TEST(SSLTest::reconnectTest),
                               TEST(SSLTest::proxyRefusedReconnectTest),
+                              TEST(SSLTest::proxyNegotiationPollTest),
                               TEST(SSLTest::noReconnectAfterSendTest),
                               TEST(SSLTest::noReconnectByDefaultTest),
                               TEST(SSLTest::reconnectAfterTimeoutTest),
@@ -465,6 +466,43 @@ struct SSLTest : tpunit::TestFixture
         EXPECT_EQUAL(transaction.fullResponse.content, "proxy error");
         EXPECT_EQUAL(transaction.reconnectAttempts, SStandaloneHTTPSManager::MAX_RECONNECT_ATTEMPTS);
         EXPECT_EQUAL(proxy.connections, SStandaloneHTTPSManager::MAX_RECONNECT_ATTEMPTS + 1);
+    }
+
+    void proxyNegotiationPollTest()
+    {
+        // Given a proxy that accepts the connection but has not answered the CONNECT yet.
+        const uint16_t port = FakeHTTPServer::unusedPort();
+        FakeHTTPServer proxy(port);
+        SHTTPSProxySocket socket("127.0.0.1:" + to_string(port), "example.com:443", "");
+        socket.send(SData("GET / HTTP/1.1").serialize());
+        const auto poll = [&](uint64_t timeoutUS) {
+            fd_map fdm;
+            STCPManager::prePoll(fdm, socket);
+            S_poll(fdm, timeoutUS);
+            STCPManager::postPoll(fdm, socket);
+        };
+
+        // When the socket is polled for half a second.
+        int polls = 0;
+        const uint64_t stopAt = STimeNow() + 500'000;
+        while (STimeNow() < stopAt) {
+            poll(100'000);
+            proxy.answer("");
+            polls++;
+        }
+
+        // Then poll waits for the proxy instead of waking up for the request that can't be sent yet.
+        ASSERT_EQUAL(socket.state.load(), STCPManager::Socket::CONNECTED);
+        ASSERT_LESS_THAN(polls, 10);
+
+        // When the proxy answers the CONNECT.
+        proxy.answer("HTTP/1.1 200 Connection established\r\n\r\n");
+        const uint64_t before = STimeNow();
+        poll(5'000'000);
+
+        // Then the reply wakes up the poll and opens the tunnel.
+        ASSERT_LESS_THAN(STimeNow() - before, 1'000'000);
+        ASSERT_TRUE(socket.tunnelEstablished());
     }
 
     void noReconnectAfterSendTest()

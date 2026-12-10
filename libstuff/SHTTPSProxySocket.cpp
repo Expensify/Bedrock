@@ -107,6 +107,12 @@ bool SHTTPSProxySocket::send(const string& buffer, size_t* bytesSentCount)
     return send(bytesSentCount);
 }
 
+bool SHTTPSProxySocket::wantsToSend()
+{
+    lock_guard<decltype(sendRecvMutex)> lock(sendRecvMutex);
+    return !preSendBuffer.empty();
+}
+
 bool SHTTPSProxySocket::recv()
 {
     lock_guard<decltype(sendRecvMutex)> lock(sendRecvMutex);

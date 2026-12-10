@@ -364,7 +364,7 @@ private:
     // Finds the latest nonblank entry at or before index. Returns ID 0 and an empty hash if none is retained.
     void getLastNonBlankCommit(uint64_t index, uint64_t& commitID, string& hash);
 
-    // Looks up a range of commits. Returns raw query data which may be compressed.
+    // Looks up a range of commits. Returns hash, raw (possibly compressed) query, and replication snapshot in ID order.
     int getCompressedCommits(uint64_t fromIndex, uint64_t toIndex, SQResult& result, uint64_t timeoutLimitUS = 0);
 
     // Set a time limit for this transaction, in US from the current time.
@@ -639,7 +639,7 @@ private:
     // Builds a UNION across legacy journals, inserting each table name between query parts.
     // Set append when the table name belongs at the end, e.g. {"SELECT MAX(id) FROM"}.
     static string _getJournalQuery(const vector<string>& journalNames, const list<string>& queryParts, bool append = false);
-    static string _getHCTreeJournalQuery();
+    static string _getHCTreeJournalQuery(const string& snapshotExpression = "");
     string _getJournalEntriesQuery(uint64_t fromIndex, uint64_t toIndex) const;
     string _getLastNonBlankQuery(uint64_t index, bool legacy, bool hct) const;
     void retireLegacyJournal(size_t journalTableIndex);

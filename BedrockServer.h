@@ -30,7 +30,7 @@ public:
         void process(SQLite& db) override;
 
 private:
-        static SData _buildRequest();
+        static SData _buildRequest(const string& version);
 
         BedrockServer& _server;
     };
