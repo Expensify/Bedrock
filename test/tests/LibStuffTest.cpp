@@ -1666,12 +1666,14 @@ struct LibStuff : tpunit::TestFixture
         ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
         ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM sqlite_master;", nullptr, nullptr, nullptr), SQLITE_OK);
 
-        // And the server is retrying its first read. It starts the thread that opens the database before its control
-        // port answers, and that thread's first read fails right away.
+        // And the server is still retrying its first read a second after its control port answers. A server that opened
+        // the database would have created its sync node by then, so a Status with no sync node shows it's still waiting
+        // for the lock.
         ASSERT_FALSE(tester.startServer(false).empty());
         this_thread::sleep_for(chrono::seconds(1));
         int status = 0;
         ASSERT_EQUAL(waitpid(tester.getPID(), &status, WNOHANG), 0);
+        ASSERT_TRUE(tester.waitForStatusTerm("syncNodeAvailable", "false", 1'000'000));
 
         // When it receives SIGTERM while the lock is still held
         kill(tester.getPID(), SIGTERM);
