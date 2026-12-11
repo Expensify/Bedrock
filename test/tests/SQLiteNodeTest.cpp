@@ -1123,7 +1123,9 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
             transaction["CommitCount"] = to_string(commitCount + 2);
             follower._onMESSAGE(leader, transaction);
             unique_lock lock(follower._replicateMutex);
-            ASSERT_TRUE(follower._replicateCV.wait_for(lock, 5s, [&]() { return follower._replicateQueue.empty(); }));
+            ASSERT_TRUE(follower._replicateCV.wait_for(lock, 5s, [&]() {
+                return follower._replicateQueue.empty();
+            }));
             EXPECT_EQUAL(db.getCommitCount(), commitCount + 2);
             EXPECT_EQUAL(db.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(commitCount + 2)), to_string(commitCount));
             return;
