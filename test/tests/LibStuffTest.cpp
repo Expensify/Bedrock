@@ -1656,34 +1656,42 @@ struct LibStuff : tpunit::TestFixture
 
     void testTerminationWhileWaitingForDatabaseLockExitsCleanly()
     {
-        // Given a server whose WAL2 database another connection holds an exclusive lock on
+        // Given a server whose WAL2 database, which doesn't have the server's journal tables yet, another connection holds
+        // an exclusive lock on
         BedrockTester tester({}, {}, 0, 0, 0, false);
         const string filename = tester.getArg("-db");
-        {
-            SQLite db(filename, 1000, 1000, 1);
-        }
+        sqlite3* setupDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &setupDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(setupDB, "PRAGMA journal_mode = WAL2; CREATE TABLE test(id INTEGER PRIMARY KEY);", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close_v2(setupDB);
         sqlite3* lockingDB = nullptr;
         ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
         ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM sqlite_master;", nullptr, nullptr, nullptr), SQLITE_OK);
 
-        // And the server is still retrying its first read a second after its control port answers. A server that opened
-        // the database would have created its sync node by then, so a Status with no sync node shows it's still waiting
-        // for the lock.
+        // And the server is still retrying its first read two seconds after its control port answers. A server that
+        // opened the database would have created its sync node by then, so a Status with no sync node shows it's still
+        // waiting for the lock.
         ASSERT_FALSE(tester.startServer(false).empty());
-        this_thread::sleep_for(chrono::seconds(1));
+        this_thread::sleep_for(chrono::seconds(2));
         int status = 0;
         ASSERT_EQUAL(waitpid(tester.getPID(), &status, WNOHANG), 0);
         ASSERT_TRUE(tester.waitForStatusTerm("syncNodeAvailable", "false", 1'000'000));
 
-        // When it receives SIGTERM while the lock is still held
+        // When it receives SIGTERM, and the lock clears before its next read
         kill(tester.getPID(), SIGTERM);
-        const bool didExit = tester.waitForExit(status, 30'000'000);
         sqlite3_close_v2(lockingDB);
+        const bool didExit = tester.waitForExit(status, 30'000'000);
 
-        // Then it exits normally instead of aborting
+        // Then it exits normally instead of aborting, without starting up, which would have created its journal tables
         ASSERT_TRUE(didExit);
         ASSERT_TRUE(WIFEXITED(status));
         ASSERT_EQUAL(WEXITSTATUS(status), 0);
+        sqlite3* checkDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &checkDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        SQResult journalTables;
+        ASSERT_EQUAL(SQuery(checkDB, "SELECT name FROM sqlite_master WHERE name = 'journal';", journalTables), SQLITE_OK);
+        sqlite3_close_v2(checkDB);
+        ASSERT_TRUE(journalTables.empty());
     }
 
     void SRedactSensitiveValuesTest()

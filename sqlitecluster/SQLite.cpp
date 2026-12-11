@@ -221,6 +221,19 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
 
     static constexpr int retryIntervalSeconds = 5;
     static constexpr int maxRetrySeconds = 15 * 60;
+
+    // Termination signals are blocked and recorded by the signal thread, and nothing inspects them until after the
+    // server is constructed, so we need to check for them while we retry or the process ignores SIGTERM for the whole
+    // retry period.
+    const auto exitIfTerminationRequested = []() {
+        if (STerminationSignalCount()) {
+            SINFO("Received termination signal while waiting for the database lock, exiting.");
+
+            // Exiting destroys the global signal thread, which aborts the process if that thread is still joinable.
+            SStopSignalThread();
+            exit(0);
+        }
+    };
     int result;
     bool didOpen = false;
     int elapsedSeconds = 0;
@@ -246,19 +259,13 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
                   << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
         }
         sqlite3_close_v2(db);
-
-        // Termination signals are blocked and recorded by the signal thread, and nothing inspects them until after the
-        // server is constructed, so we need to check for them here or the process ignores SIGTERM for the whole retry
-        // period.
-        if (STerminationSignalCount()) {
-            SINFO("Received termination signal while waiting for the database lock, exiting.");
-
-            // Exiting destroys the global signal thread, which aborts the process if that thread is still joinable.
-            SStopSignalThread();
-            exit(0);
-        }
+        exitIfTerminationRequested();
         sleep(retryIntervalSeconds);
         elapsedSeconds += retryIntervalSeconds;
+
+        // A signal that arrives during the sleep must stop the next attempt, which could otherwise succeed and continue
+        // startup, or be the last one and abort.
+        exitIfTerminationRequested();
     }
     if (result && didOpen) {
         SERROR("Reading '" << filename << "' returned " << result << ", Extended error code: " << sqlite3_extended_errcode(db));
