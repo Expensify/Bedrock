@@ -35,7 +35,7 @@ void STCPManager::prePoll(fd_map& fdm, Socket& socket)
             SFDset(fdm, socket.s, SWRITEEVTS);
         } else if (!socket.ssl) {
             // No SSL, just send if we have anything buffered
-            if (!socket.sendBufferEmpty()) {
+            if (socket.wantsToSend()) {
                 SFDset(fdm, socket.s, SWRITEEVTS);
             }
         } else {
@@ -378,6 +378,11 @@ bool STCPManager::Socket::sendBufferEmpty()
 {
     lock_guard<decltype(sendRecvMutex)> lock(sendRecvMutex);
     return sendBuffer.empty();
+}
+
+bool STCPManager::Socket::wantsToSend()
+{
+    return !sendBufferEmpty();
 }
 
 string STCPManager::Socket::sendBufferCopy()

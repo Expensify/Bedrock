@@ -64,6 +64,7 @@ class SQLiteNode : public STCPManager {
     friend struct SQLiteNodeTest;
     friend struct SQLiteNodeJournalRollbackTest;
     friend struct SQLiteNodeBroadcastTest;
+    friend struct SQLiteNodeSyncReplayTest;
     friend class SQLiteNodeTester;
 
 public:
