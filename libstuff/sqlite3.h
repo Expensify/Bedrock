@@ -148,10 +148,10 @@ extern "C" {
 */
 #define SQLITE_VERSION        "3.54.0"
 #define SQLITE_VERSION_NUMBER 3054000
-#define SQLITE_SOURCE_ID      "2026-10-28 14:52:42 cba71c08bcfddc65afd22075d73785be3077fef36ebad607dfa8dcbe8b061327"
+#define SQLITE_SOURCE_ID      "2026-12-10 17:30:15 eba9cd20065a9be6ccf320bb5be1667469491ec9be627a8e5ee63be206a34e0c"
 #define SQLITE_SCM_BRANCH     "hctree-bedrock-lcd-ex"
 #define SQLITE_SCM_TAGS       ""
-#define SQLITE_SCM_DATETIME   "2026-10-28T14:52:42.704Z"
+#define SQLITE_SCM_DATETIME   "2026-12-10T17:30:15.008Z"
 
 /*
 ** CAPI3REF: Run-Time Library Version Numbers
