@@ -433,22 +433,14 @@ void BedrockCommand::postPoll(fd_map& fdm, uint64_t nextActivity, uint64_t maxWa
         if (!transaction->timeoutAt) {
             transaction->timeoutAt = _timeout;
         }
-        transaction->manager.postPoll(fdm, *transaction, nextActivity, maxWaitMS);
+        transaction->manager.postPoll(fdm, *transaction, nextActivity, chrono::milliseconds(maxWaitMS));
         requestIt++;
     }
 }
 
 void BedrockCommand::setTimeout(chrono::milliseconds timeoutDuration)
 {
-    setTimeout(static_cast<uint64_t>(timeoutDuration.count()));
-}
-
-void BedrockCommand::setTimeout(uint64_t timeoutDurationMS)
-{
-    // Because _timeout is in microseconds.
-    timeoutDurationMS *= 1'000;
-    timeoutDurationMS += STimeNow();
-    _timeout = timeoutDurationMS;
+    _timeout = STimeNow() + chrono::duration_cast<chrono::microseconds>(timeoutDuration).count();
 }
 
 bool BedrockCommand::shouldCommitEmptyTransactions() const

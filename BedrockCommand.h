@@ -299,9 +299,7 @@ private:
         return _timeout;
     }
 
-    // This updates the timeout for this command to the specified number of milliseconds from the current time.
-    void setTimeout(uint64_t timeoutDurationMS);
-
+    // This updates the timeout for this command to the specified duration from the current time.
     void setTimeout(chrono::milliseconds timeoutDuration);
 
     // Return the number of commands in existence.

@@ -482,7 +482,7 @@ void BedrockCore::decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, ui
 {
     const auto remainingTimeUS = getRemainingTime(command, false);
     if (chrono::microseconds(timeoutMS * 1000ull) < remainingTimeUS) {
-        command->setTimeout(timeoutMS);
+        command->setTimeout(chrono::milliseconds(timeoutMS));
         const auto newRemainingTimeUS = getRemainingTime(command, false);
         _db.setTimeout(newRemainingTimeUS);
         SINFO("Decreased command timeout from " << STIMESTAMP(STimeNow() + remainingTimeUS.count()) << " to " << STIMESTAMP(STimeNow() + newRemainingTimeUS.count()));

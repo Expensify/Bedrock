@@ -386,7 +386,7 @@ struct SSLTest : tpunit::TestFixture
             uint64_t nextActivity = STimeNow();
             manager.prePoll(fdm, transaction);
             S_poll(fdm, 100'000);
-            manager.postPoll(fdm, transaction, nextActivity, timeoutMS);
+            manager.postPoll(fdm, transaction, nextActivity, chrono::milliseconds(timeoutMS));
             onPoll();
         }
     }
