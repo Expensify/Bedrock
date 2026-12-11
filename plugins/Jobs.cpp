@@ -23,6 +23,17 @@ static const set<string> IGNORED_BEDROCK_JOB_DATA_KEYS = {
     "_commitCounts",
 };
 
+static const string PARKED_ROOT =
+    "CASE WHEN state = 'PAUSED' AND parentJobID = 0 AND JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true' THEN NOT EXISTS("
+    "SELECT 1 FROM jobs child WHERE child.parentJobID != 0 AND child.parentJobID = jobs.jobID) ELSE 0 END";
+
+static bool requestsRepeatUpdate(const STable& job)
+{
+    const bool setsRepeat = SContains(job, "repeat") && !job.at("repeat").empty();
+    const bool canOverwrite = !SContains(job, "overwrite") || job.at("overwrite") == "true" || job.at("overwrite").empty();
+    return setsRepeat && canOverwrite;
+}
+
 static bool isJobMetadata(const string& key)
 {
     const auto matchesKey = [&key](const string& metadataKey) {
@@ -42,15 +53,23 @@ static void validateJobData(const string& data, const string& name = "Data")
     STHROW("402 " + name + " is not a valid JSON Object");
 }
 
+static JSON::Value callerJobData(const string& data)
+{
+    auto callerData = JSON::Value::parse(data);
+    for (const string& key : IGNORED_BEDROCK_JOB_DATA_KEYS) {
+        callerData.erase(key);
+    }
+    return callerData;
+}
+
 static bool callerDataEquals(const string& leftData, const string& rightData)
 {
-    JSON::Value left = JSON::Value::parse(leftData);
-    JSON::Value right = JSON::Value::parse(rightData);
-    for (const string& key : IGNORED_BEDROCK_JOB_DATA_KEYS) {
-        left.erase(key);
-        right.erase(key);
-    }
-    return left == right;
+    return callerJobData(leftData) == callerJobData(rightData);
+}
+
+static string callerJobDataDigest(const string& data)
+{
+    return SToHex(SHashSHA256(callerJobData(data).serialize()));
 }
 
 static bool membersEqual(const JSON::Value& left, const JSON::Value& right, const string& key)
@@ -574,9 +593,8 @@ bool BedrockJobsCommand::peek(SQLite& db)
                         }
                         const bool alreadyRerunIfDataChanged = result[0][3] == "1";
                         const string incomingData = job["data"].empty() ? "{}" : job["data"];
-                        const bool matchingData =
-                            callerDataEquals(result[0][1], incomingData);
-                        if (SIEquals(requestVerb, "CreateJob") && matchingData &&
+                        const bool matchingData = callerDataEquals(result[0][1], incomingData);
+                        if (SIEquals(requestVerb, "CreateJob") && matchingData && !requestsRepeatUpdate(job) &&
                             (alreadyRerunIfDataChanged || !optsIntoRerunIfDataChanged)) {
                             // Return early, no need to pass to leader, there are no more jobs to create.
                             SINFO("Job already existed and unique flag was passed, reusing existing job " << result[0][0] << ", mocked? " << (mockRequest ? "true" : "false"));
@@ -742,14 +760,15 @@ void BedrockJobsCommand::process(SQLite& db)
             int64_t updateJobID = 0;
             bool existingRerunIfDataChanged = false;
             bool enablesRerunIfDataChangedWithoutDataChange = false;
+            bool matchingData = false;
             if (SContains(job, "unique") && job["unique"] == "true") {
                 SQResult result;
                 SDEBUG("Unique flag was passed, checking existing job with name " << job["name"] << ", mocked? "
                        << (mockRequest ? "true" : "false"));
                 string operation = mockRequest ? "IS NOT" : "IS";
                 if (!db.read("SELECT jobID, JSON_REMOVE(data, '$._bedrockRerunIfDataChanged', '$._bedrockJobAttempt'), "
-                             "JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true' "
-                             "FROM jobs "
+                             "JSON_TYPE(data, '$._bedrockRerunIfDataChanged') = 'true', " + (requestsRepeatUpdate(job) ? PARKED_ROOT : "0") +
+                             " FROM jobs "
                              "WHERE name = " + SQ(job["name"]) +
                              "  AND JSON_EXTRACT(data, '$.mockRequest') " + operation + " NULL;",
                              result)) {
@@ -759,13 +778,12 @@ void BedrockJobsCommand::process(SQLite& db)
                 if (!result.empty()) {
                     existingRerunIfDataChanged = result[0][2] == "1";
                     const string incomingData = job["data"].empty() ? "{}" : job["data"];
-                    const bool matchingData =
-                        callerDataEquals(result[0][1], incomingData);
+                    matchingData = callerDataEquals(result[0][1], incomingData);
                     enablesRerunIfDataChangedWithoutDataChange =
                         optsIntoRerunIfDataChanged && !existingRerunIfDataChanged && matchingData;
 
-                    // If the data matches, update the job only when enabling rerunIfDataChanged for the first time.
-                    if (matchingData && (existingRerunIfDataChanged || !optsIntoRerunIfDataChanged)) {
+                    // A new repeat schedule or opt-in must reach the write before reusing the job.
+                    if (matchingData && result[0][3] != "1" && (existingRerunIfDataChanged || !optsIntoRerunIfDataChanged)) {
                         SINFO("Job already existed and unique flag was passed, reusing existing job "
                               << result[0][0] << ", mocked? " << (mockRequest ? "true" : "false"));
 
@@ -870,13 +888,19 @@ void BedrockJobsCommand::process(SQLite& db)
                     }
                 } else if (!SContains(job, "overwrite") || job["overwrite"] == "true" || job["overwrite"] == "") {
                     // Update the job data and keep rerunIfDataChanged enabled.
-                    const string updatedData = rerunIfDataChanged ?
+                    const string updatedData = matchingData ? "data" : rerunIfDataChanged ?
                         "JSON_SET(JSON_PATCH(data, " + safeData +
                         "), '$._bedrockRerunIfDataChanged', JSON('true'))" :
                         "JSON_PATCH(data, " + safeData + ")";
 
+                    // Only opted-in root jobs can park. Wake them in the same write that merges new data.
+                    const string shouldWake = PARKED_ROOT + " AND (" + updatedData + " != JSON(data) OR " + SQ(job["repeat"]) + " != '')";
+                    const string wakeParkedJob = existingRerunIfDataChanged ?
+                        "state = IIF(" + shouldWake + ", 'QUEUED', state), "
+                        "nextRun = IIF(" + shouldWake + ", MIN(nextRun, " + safeFirstRun + "), nextRun), " : "";
+
                     // Update the existing job.
-                    if (!db.writeIdempotent("UPDATE jobs SET "
+                    if (!db.writeIdempotent("UPDATE jobs SET " + wakeParkedJob +
                                              "repeat   = " + SQ(SToUpper(job["repeat"])) + ", " +
                                              "data     = " + updatedData + ", " +
                                              "priority = " + SQ(priority) + " " +
@@ -1181,6 +1205,9 @@ void BedrockJobsCommand::process(SQLite& db)
                     STHROW("502 Failed to save job attempt");
                 }
                 job["jobAttempt"] = attempt;
+                if (!digestObjects.empty()) {
+                    job["jobDataDigest"] = callerJobDataDigest(result[c][2]);
+                }
             }
             string jobResponse = SComposeJSONObject(job);
             if (job.count("jobAttempt") && !digestObjects.empty()) {
@@ -1384,6 +1411,13 @@ void BedrockJobsCommand::process(SQLite& db)
         if (delay < 0) {
             STHROW("402 Must specify a non-negative delay when retrying");
         }
+        const bool wantsToPark = request.isSet("parkIfUnchanged");
+        if (wantsToPark) {
+            BedrockPlugin::verifyAttributeSize(request, "parkIfUnchanged", 64, 64);
+            if (delay != 0) {
+                STHROW("402 Parking cannot have a retry delay");
+            }
+        }
         const string jobID = SQ(request.calc64("jobID"));
         const string now = SQ(SCURRENT_TIMESTAMP_MS());
         // Keep child-result cleanup on the standard retry path.
@@ -1392,7 +1426,7 @@ void BedrockJobsCommand::process(SQLite& db)
             " AND (state = 'RUNNING' OR (state = 'RUNQUEUED' AND nextRun > " + now + "))"
             " AND NOT EXISTS(SELECT 1 FROM jobs WHERE parentJobID != 0 AND parentJobID = " + jobID + ")";
         SQResult result;
-        if (!db.read("SELECT data FROM jobs" + activeJob + ";", result)) {
+        if (!db.read("SELECT data, repeat FROM jobs" + activeJob + ";", result)) {
             STHROW("502 Failed to read running job");
         }
         if (result.empty()) {
@@ -1405,30 +1439,99 @@ void BedrockJobsCommand::process(SQLite& db)
             STHROW("409 Job attempt changed");
         }
 
-        vector<string> removalPaths;
+        if (wantsToPark && !result[0][1].empty()) {
+            STHROW("405 Recurring jobs cannot be parked");
+        }
+        bool patchApplied = !wantsToPark || callerJobDataDigest(result[0][0]) == request["parkIfUnchanged"];
+
+        vector<JSON::Value> checkedChanges;
+        const auto getPath = [](const string& objectName, const string& entryKey) {
+            return "$." + JSON::Value(objectName).serialize() + "." + JSON::Value(entryKey).serialize();
+        };
+
         try {
-            const auto removals = JSON::Value::parse(request.content);
-            if (!removals.isArray()) {
+            const auto changes = JSON::Value::parse(request.content);
+            if (!changes.isArray() || (wantsToPark && changes.size() != 0)) {
                 STHROW("402 Invalid job data patch");
             }
-            for (const auto& removal : JSON::ConstArrayValue(removals)) {
-                if (!removal.isObject() || removal.size() != 3) {
+
+            set<pair<string, string>> changedEntries;
+            for (const auto& change : JSON::ConstArrayValue(changes)) {
+                if (!change.isObject() || !change.hasMember("expectedSHA256")) {
                     STHROW("402 Invalid job data patch");
                 }
-                const string& objectName = removal.getStringMemberWithDefault("object");
-                const string& entryKey = removal.getStringMemberWithDefault("key");
-                const string& expectedSHA256 = removal.getStringMemberWithDefault("expectedSHA256");
-                if (objectName.empty() || entryKey.empty() || isJobMetadata(objectName) || expectedSHA256.size() != 64) {
+                const bool hasValue = change.hasMember("value");
+                const bool isMove = change.hasMember("moveFrom");
+                if ((hasValue && isMove) || change.size() != (hasValue || isMove ? 4 : 3)) {
+                    STHROW("402 Invalid job data patch");
+                }
+                const string& objectName = change.getStringMemberWithDefault("object");
+                const string& entryKey = change.getStringMemberWithDefault("key");
+                const auto& expectedSHA256 = change["expectedSHA256"];
+                if (objectName.empty() || entryKey.empty() || isJobMetadata(objectName) ||
+                    (!expectedSHA256.isNull() && (!expectedSHA256.isString() || expectedSHA256.getString().size() != 64)) ||
+                    !changedEntries.emplace(objectName, entryKey).second) {
                     STHROW("402 Invalid job data patch");
                 }
 
-                const auto& savedEntries = expectedData.getMemberWithDefault(objectName);
-                if (!savedEntries.isObject() || !savedEntries.hasMember(entryKey) ||
-                    SToHex(SHashSHA256(savedEntries[entryKey].serialize())) != expectedSHA256) {
-                    STHROW("409 Job entry changed");
+                if (isMove) {
+                    const auto& source = change["moveFrom"];
+                    if (!expectedSHA256.isNull() || !source.isObject() || source.size() != 3) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const string& sourceObject = source.getStringMemberWithDefault("object");
+                    const string& sourceKey = source.getStringMemberWithDefault("key");
+                    const string& sourceDigest = source.getStringMemberWithDefault("expectedSHA256");
+
+                    // Reject a repeated entry so every move uses the same stored data.
+                    if (sourceObject.empty() || sourceKey.empty() || sourceDigest.size() != 64 ||
+                        isJobMetadata(sourceObject) || !changedEntries.emplace(sourceObject, sourceKey).second) {
+                        STHROW("402 Invalid job data move");
+                    }
+                    const auto& entries = expectedData.getMemberWithDefault(sourceObject);
+                    if (!entries.isObject() || !entries.hasMember(sourceKey) ||
+                        SToHex(SHashSHA256(entries[sourceKey].serialize())) != sourceDigest) {
+                        patchApplied = false;
+                    }
                 }
-                removalPaths.emplace_back("$." + JSON::Value(objectName).serialize() + "." + JSON::Value(entryKey).serialize());
-                expectedData[objectName].erase(entryKey);
+
+                const auto& savedEntries = expectedData.getMemberWithDefault(objectName);
+                const bool entryExists = savedEntries.isObject() && savedEntries.hasMember(entryKey);
+                const bool matchesEntry = expectedSHA256.isNull() ? !entryExists :
+                    entryExists && SToHex(SHashSHA256(savedEntries[entryKey].serialize())) == expectedSHA256.getString();
+                if (!matchesEntry || (expectedData.hasMember(objectName) && !savedEntries.isObject())) {
+                    patchApplied = false;
+                }
+            }
+
+            // Each precondition refers to the same stored snapshot.
+            if (patchApplied) {
+                for (const auto& change : JSON::ConstArrayValue(changes)) {
+                    const string& objectName = change["object"].getString();
+                    const string& entryKey = change["key"].getString();
+                    JSON::Value edit({{"path", getPath(objectName, entryKey)}});
+                    if (change.hasMember("moveFrom") || change.hasMember("value")) {
+                        if (!expectedData.hasMember(objectName)) {
+                            expectedData[objectName] = JSON::Value(JSON::OBJECT);
+                        }
+                        if (change.hasMember("moveFrom")) {
+                            const auto& source = change["moveFrom"];
+                            const string& sourceObject = source["object"].getString();
+                            const string& sourceKey = source["key"].getString();
+                            edit["sourcePath"] = getPath(sourceObject, sourceKey);
+                            auto& entries = expectedData[sourceObject];
+                            JSON::Value original = move(entries[sourceKey]);
+                            entries.erase(sourceKey);
+                            expectedData[objectName][entryKey] = move(original);
+                        } else {
+                            edit["value"] = change["value"];
+                            expectedData[objectName][entryKey] = change["value"];
+                        }
+                    } else if (expectedData.hasMember(objectName)) {
+                        expectedData[objectName].erase(entryKey);
+                    }
+                    checkedChanges.push_back(move(edit));
+                }
             }
         } catch (const JSON::Error&) {
             STHROW("402 Invalid job data patch");
@@ -1436,31 +1539,44 @@ void BedrockJobsCommand::process(SQLite& db)
 
         expectedData.erase("retryAfterCount");
 
-        // Apply removals to the stored data so retained job contents stay out of the replicated SQL.
+        // End this attempt even when its data changed. The next worker receives the complete current job.
+        const bool shouldPark = wantsToPark && patchApplied;
+        const string nextRun = delay == 0 || !patchApplied ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
+
+        // Read move sources from the original row so old job content stays in SQLite.
         const string dataUpdate = R"SQL((
-            WITH RECURSIVE removals(step, patchedData) AS (
+            WITH RECURSIVE edits(step, patchedData) AS (
                 SELECT 0, JSONB_REMOVE(data, '$.retryAfterCount')
                 UNION ALL
-                SELECT step + 1, JSONB_REMOVE(patchedData, JSON_EXTRACT(:paths, '$[' || step || ']'))
-                FROM removals
-                WHERE step < JSON_ARRAY_LENGTH(:paths)
+                SELECT step + 1,
+                    CASE
+                        WHEN JSON_TYPE(edit.value, '$.sourcePath') IS NOT NULL THEN JSONB_REMOVE(
+                            JSONB_SET(patchedData, edit.value ->> '$.path', JSONB(data -> (edit.value ->> '$.sourcePath'))),
+                            edit.value ->> '$.sourcePath'
+                        )
+                        WHEN JSON_TYPE(edit.value, '$.value') IS NOT NULL THEN
+                            JSONB_SET(patchedData, edit.value ->> '$.path', JSONB(edit.value -> '$.value'))
+                        ELSE JSONB_REMOVE(patchedData, edit.value ->> '$.path')
+                    END
+                FROM edits
+                JOIN JSON_EACH(:changes) AS edit ON edit.key = edits.step
             )
             SELECT JSON(patchedData)
-            FROM removals
-            WHERE step = JSON_ARRAY_LENGTH(:paths)
+            FROM edits
+            WHERE step = JSON_ARRAY_LENGTH(:changes)
         ))SQL";
-        const string nextRun = delay == 0 ? now : "DATETIME(" + now + ", " + SQ("+" + to_string(delay) + " seconds") + ")";
-        const map<string, SQLite::Parameter> params = {{":paths", SQLite::Parameter::text(JSON::Value(removalPaths).serialize())}};
+        const map<string, SQLite::Parameter> params = {{":changes", SQLite::Parameter::text(JSON::Value(checkedChanges).serialize())}};
         SQResult updated;
-        if (!db.writeIdempotent("UPDATE jobs SET state = 'QUEUED', nextRun = " + nextRun +
-                                ", data = " + dataUpdate + activeJob + " RETURNING data;", params, updated)) {
+        if (!db.writeIdempotent("UPDATE jobs SET state = " + SQ(shouldPark ? "PAUSED" : "QUEUED") +
+                                ", nextRun = " + nextRun + ", data = " + dataUpdate + activeJob + " RETURNING data;", params, updated)) {
             STHROW("502 Failed to apply job data patch");
         }
 
         // Roll back if SQLite path lookup and the exact C++ member checks select different entries.
         if (updated.empty() || !(JSON::Value::parse(updated[0][0]) == expectedData)) {
-            STHROW("409 Job entries could not be removed exactly");
+            STHROW("409 Job entries could not be changed exactly");
         }
+        response.content = JSON::Value({{"patchApplied", patchApplied}}).serialize();
         return;
     }
     // ----------------------------------------------------------------------
