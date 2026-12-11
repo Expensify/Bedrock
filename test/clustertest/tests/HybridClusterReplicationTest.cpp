@@ -25,7 +25,7 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
     {
         vector<unique_ptr<BedrockTester>> nodes;
 
-        explicit Cluster(Backend leaderBackend, bool parallelCommits = true)
+        explicit Cluster(Backend leaderBackend, bool parallelLeader = true)
         {
             const vector<Backend> backends{leaderBackend, Backend::EXPERIMENTAL_HCTREE, Backend::HCTREE, Backend::WAL2, leaderBackend};
             for (size_t i = 0; i < backends.size(); ++i) {
@@ -41,7 +41,7 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
                 if (backends[i] == Backend::EXPERIMENTAL_HCTREE) {
                     args["-hctreeExperimentalMode"] = "";
                 }
-                if (i == 0 && parallelCommits) {
+                if ((i == 0 && parallelLeader) || i == 1) {
                     args["-parallelCommits"] = "";
                 }
                 nodes.push_back(make_unique<BedrockTester>(args, list<string>{}, 0, 0, 0, false));
@@ -152,9 +152,9 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
         checkFollowerUpgrade(true);
     }
 
-    void checkFollowerUpgrade(bool parallelCommits)
+    void checkFollowerUpgrade(bool parallelLeader)
     {
-        Cluster cluster(Backend::EXPERIMENTAL_HCTREE, parallelCommits);
+        Cluster cluster(Backend::EXPERIMENTAL_HCTREE, parallelLeader);
         ASSERT_TRUE(cluster.initialize());
         BedrockTester& leader = *cluster.nodes[0];
         SData marker("Query");
@@ -191,11 +191,12 @@ struct HybridClusterReplicationTest : tpunit::TestFixture
         EXPECT_EQUAL(follower.readDB("SELECT MAX(cid) FROM hct_journal;"), to_string(target));
         SQResult expected, actual;
         ASSERT_EQUAL(leader.readDB("SELECT snapshot < cid - 1 FROM hct_journal WHERE cid = " + SQ(target) + ";"), "1");
-        const string journalRange = " FROM hct_journal WHERE cid > " + SQ(boundary) + " ORDER BY cid;";
-        const string expectedSnapshot = parallelCommits ? "snapshot" : "cid - 1";
-        ASSERT_TRUE(leader.readDB("SELECT cid, " + expectedSnapshot + " AS snapshot" + journalRange, expected));
-        ASSERT_TRUE(follower.readDB("SELECT cid, snapshot" + journalRange, actual));
-        EXPECT_EQUAL(actual.serializeToText(), expected.serializeToText());
+        const string snapshots = "SELECT cid, snapshot FROM hct_journal WHERE cid > " + SQ(boundary) + " ORDER BY cid;";
+        ASSERT_TRUE(leader.readDB(snapshots, expected));
+        for (BedrockTester* receiver : {cluster.nodes[1].get(), &follower}) {
+            ASSERT_TRUE(receiver->readDB(snapshots, actual));
+            EXPECT_EQUAL(actual.serializeToText(), expected.serializeToText());
+        }
         EXPECT_EQUAL(follower.readDB("SELECT value FROM marker;"), "1");
         ASSERT_TRUE(leader.readDB(journalQuery, expected));
         ASSERT_TRUE(follower.readDB(journalQuery, actual));
