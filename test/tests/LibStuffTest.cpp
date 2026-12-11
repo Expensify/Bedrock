@@ -1,6 +1,7 @@
 #include <libstuff/JSON/Utils.h>
 #include <arpa/inet.h>
 #include <cstring>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <libstuff/libstuff.h>
@@ -8,6 +9,7 @@
 #include <libstuff/SHTTPResponseParser.h>
 #include <libstuff/SQResult.h>
 #include <libstuff/SRandom.h>
+#include <libstuff/SThread.h>
 #include <sqlitecluster/SQLite.h>
 #include <test/lib/BedrockTester.h>
 
@@ -74,6 +76,8 @@ struct LibStuff : tpunit::TestFixture
                                      TEST(LibStuff::testSQueryBoundParameterInjections),
                                      TEST(LibStuff::testReadRejectsWrites),
                                      TEST(LibStuff::testInterruptedWriteAllowsNonDeterministicReads),
+                                     TEST(LibStuff::testOpenWaitsForDatabaseLock),
+                                     TEST(LibStuff::testTerminationWhileWaitingForDatabaseLockExitsCleanly),
                                      TEST(LibStuff::SRedactSensitiveValuesTest),
                                      TEST(LibStuff::SComposeHTTPTest),
                                      TEST(LibStuff::testEncodeDecodeURIComponent),
@@ -1613,6 +1617,81 @@ struct LibStuff : tpunit::TestFixture
 
         // Then the read is allowed, since it is not a write
         ASSERT_TRUE(readSucceeded);
+    }
+
+    void testOpenWaitsForDatabaseLock()
+    {
+        // Given an existing WAL2 database
+        TempDBFile dbFile;
+        {
+            SQLite db(dbFile.filename, 1000, 1000, 1);
+            db.beginTransaction(SQLite::TRANSACTION_TYPE::EXCLUSIVE);
+            db.write("CREATE TABLE testTable(id INTEGER PRIMARY KEY, value TEXT);");
+            db.write("INSERT INTO testTable VALUES(1, 'value1');");
+            db.prepare();
+            db.commit();
+        }
+
+        // And a connection that holds an exclusive lock on it, like a previous process does while its last connection
+        // checkpoints the WAL on close
+        sqlite3* lockingDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(dbFile.filename, &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM testTable;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        // When a new handle opens the database while the lock is held for longer than a single query retries on its own
+        const auto start = chrono::steady_clock::now();
+        auto [releaseThread, releaseResult] = SThread([lockingDB]() {
+            this_thread::sleep_for(chrono::seconds(3));
+            sqlite3_close_v2(lockingDB);
+        });
+        SQLite db(dbFile.filename, 1000, 1000, 1);
+        const int64_t elapsedMS = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
+        releaseThread.join();
+        releaseResult.get();
+
+        // Then the handle waits for the lock instead of aborting, and reads the existing data
+        ASSERT_GREATER_THAN_EQUAL(elapsedMS, 3000);
+        ASSERT_EQUAL(db.read("SELECT value FROM testTable WHERE id = 1;"), "value1");
+    }
+
+    void testTerminationWhileWaitingForDatabaseLockExitsCleanly()
+    {
+        // Given a server whose WAL2 database, which doesn't have the server's journal tables yet, another connection holds
+        // an exclusive lock on
+        BedrockTester tester({}, {}, 0, 0, 0, false);
+        const string filename = tester.getArg("-db");
+        sqlite3* setupDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &setupDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(setupDB, "PRAGMA journal_mode = WAL2; CREATE TABLE test(id INTEGER PRIMARY KEY);", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close_v2(setupDB);
+        sqlite3* lockingDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &lockingDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        ASSERT_EQUAL(sqlite3_exec(lockingDB, "PRAGMA locking_mode = EXCLUSIVE; SELECT COUNT(*) FROM sqlite_master;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        // And the server is still retrying its first read two seconds after its control port answers. A server that
+        // opened the database would have created its sync node by then, so a Status with no sync node shows it's still
+        // waiting for the lock.
+        ASSERT_FALSE(tester.startServer(false).empty());
+        this_thread::sleep_for(chrono::seconds(2));
+        int status = 0;
+        ASSERT_EQUAL(waitpid(tester.getPID(), &status, WNOHANG), 0);
+        ASSERT_TRUE(tester.waitForStatusTerm("syncNodeAvailable", "false", 1'000'000));
+
+        // When it receives SIGTERM, and the lock clears before its next read
+        kill(tester.getPID(), SIGTERM);
+        sqlite3_close_v2(lockingDB);
+        const bool didExit = tester.waitForExit(status, 30'000'000);
+
+        // Then it exits normally instead of aborting, without starting up, which would have created its journal tables
+        ASSERT_TRUE(didExit);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQUAL(WEXITSTATUS(status), 0);
+        sqlite3* checkDB = nullptr;
+        ASSERT_EQUAL(sqlite3_open_v2(filename.c_str(), &checkDB, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        SQResult journalTables;
+        ASSERT_EQUAL(SQuery(checkDB, "SELECT name FROM sqlite_master WHERE name = 'journal';", journalTables), SQLITE_OK);
+        sqlite3_close_v2(checkDB);
+        ASSERT_TRUE(journalTables.empty());
     }
 
     void SRedactSensitiveValuesTest()
