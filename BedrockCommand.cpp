@@ -438,9 +438,9 @@ void BedrockCommand::postPoll(fd_map& fdm, uint64_t nextActivity, uint64_t maxWa
     }
 }
 
-void BedrockCommand::setTimeout(chrono::milliseconds timeoutDuration)
+void BedrockCommand::setTimeout(chrono::milliseconds timeout)
 {
-    _timeout = STimeNow() + chrono::duration_cast<chrono::microseconds>(timeoutDuration).count();
+    _timeout = STimeNow() + chrono::duration_cast<chrono::microseconds>(timeout).count();
 }
 
 bool BedrockCommand::shouldCommitEmptyTransactions() const

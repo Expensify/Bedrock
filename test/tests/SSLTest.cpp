@@ -379,14 +379,14 @@ struct SSLTest : tpunit::TestFixture
 
     // Polls the transaction until it has a response. `onPoll` runs after each poll.
     static void waitForResponse(SStandaloneHTTPSManager& manager, SStandaloneHTTPSManager::Transaction& transaction,
-                                uint64_t timeoutMS = 300'000, const function<void()>& onPoll = [] (){})
+                                chrono::milliseconds timeout = chrono::minutes(5), const function<void()>& onPoll = [] (){})
     {
         while (!transaction.response) {
             fd_map fdm;
             uint64_t nextActivity = STimeNow();
             manager.prePoll(fdm, transaction);
             S_poll(fdm, 100'000);
-            manager.postPoll(fdm, transaction, nextActivity, chrono::milliseconds(timeoutMS));
+            manager.postPoll(fdm, transaction, nextActivity, timeout);
             onPoll();
         }
     }
@@ -423,7 +423,7 @@ struct SSLTest : tpunit::TestFixture
         transaction->timeoutAt = STimeNow() + 10'000'000;
 
         unique_ptr<FakeHTTPServer> server;
-        waitForResponse(manager, *transaction, 300'000, [&]() {
+        waitForResponse(manager, *transaction, chrono::minutes(5), [&]() {
             if (!server && transaction->reconnectAt) {
                 server = make_unique<FakeHTTPServer>(port);
             }
@@ -458,7 +458,7 @@ struct SSLTest : tpunit::TestFixture
         transaction.s = new SHTTPSProxySocket(transaction.proxyHost, transaction.targetHost, transaction.requestID);
         transaction.s->send(transaction.fullRequest.serialize());
 
-        waitForResponse(manager, transaction, 300'000, [&]() {
+        waitForResponse(manager, transaction, chrono::minutes(5), [&]() {
             proxy.answer("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\n\r\nproxy error");
         });
 
@@ -516,7 +516,7 @@ struct SSLTest : tpunit::TestFixture
         unique_ptr<SStandaloneHTTPSManager::Transaction> transaction = manager.send("http://127.0.0.1:" + to_string(port) + "/", request, SStandaloneHTTPSManager::MAX_RECONNECT_ATTEMPTS);
         transaction->timeoutAt = STimeNow() + 10'000'000;
 
-        waitForResponse(manager, *transaction, 1'000, [&]() {
+        waitForResponse(manager, *transaction, chrono::seconds(1), [&]() {
             server.answer("");
         });
 
@@ -556,7 +556,7 @@ struct SSLTest : tpunit::TestFixture
         transaction.reconnectAt = STimeNow() - 2;
         transaction.timeoutAt = STimeNow() - 1;
 
-        waitForResponse(manager, transaction, 1'000, [&]() {
+        waitForResponse(manager, transaction, chrono::seconds(1), [&]() {
             server.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
 

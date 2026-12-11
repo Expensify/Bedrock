@@ -300,7 +300,7 @@ private:
     }
 
     // This updates the timeout for this command to the specified duration from the current time.
-    void setTimeout(chrono::milliseconds timeoutDuration);
+    void setTimeout(chrono::milliseconds timeout);
 
     // Return the number of commands in existence.
     static size_t getCommandCount()

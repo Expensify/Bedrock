@@ -168,8 +168,8 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
             }
 
             if (exclusive) {
-                decreaseCommandTimeout(command, command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
-                                                                       : BedrockCommand::DEFAULT_PROCESS_TIMEOUT);
+                decreaseCommandTimeout(command, chrono::milliseconds(command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
+                                                                                            : BedrockCommand::DEFAULT_PROCESS_TIMEOUT));
             }
 
             // We start the timer here to avoid including the time spent acquiring the lock _sharedData.commitLock
@@ -271,8 +271,8 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
             }
 
             if (exclusive) {
-                decreaseCommandTimeout(command, command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
-                                                                       : BedrockCommand::DEFAULT_PROCESS_TIMEOUT);
+                decreaseCommandTimeout(command, chrono::milliseconds(command->isSynchronous ? BedrockCommand::SYNCHRONOUS_COMMAND_TIMEOUT
+                                                                                            : BedrockCommand::DEFAULT_PROCESS_TIMEOUT));
             }
         }
 
@@ -478,13 +478,13 @@ void BedrockCore::_handleCommandException(unique_ptr<BedrockCommand>& command, c
     }
 }
 
-void BedrockCore::decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, uint64_t timeoutMS)
+void BedrockCore::decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, chrono::milliseconds timeout)
 {
-    const auto remainingTimeUS = getRemainingTime(command, false);
-    if (chrono::microseconds(timeoutMS * 1000ull) < remainingTimeUS) {
-        command->setTimeout(chrono::milliseconds(timeoutMS));
-        const auto newRemainingTimeUS = getRemainingTime(command, false);
-        _db.setTimeout(newRemainingTimeUS);
-        SINFO("Decreased command timeout from " << STIMESTAMP(STimeNow() + remainingTimeUS.count()) << " to " << STIMESTAMP(STimeNow() + newRemainingTimeUS.count()));
+    const auto remainingTime = getRemainingTime(command, false);
+    if (timeout < remainingTime) {
+        command->setTimeout(timeout);
+        const auto newRemainingTime = getRemainingTime(command, false);
+        _db.setTimeout(newRemainingTime);
+        SINFO("Decreased command timeout from " << STIMESTAMP(STimeNow() + remainingTime.count()) << " to " << STIMESTAMP(STimeNow() + newRemainingTime.count()));
     }
 }
