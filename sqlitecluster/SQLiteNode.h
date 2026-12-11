@@ -219,6 +219,7 @@ private:
 
     void _enqueueReplication(SQLitePeer* peer, SData message);
     void _failReplication(SQLitePeer* peer, const SData& command, const string& reason);
+    bool _useParallelReplication() const;
 
     // Called with _replicateMutex held. Only commits whose required snapshots are already present are allowed to
     // use a replication thread.
