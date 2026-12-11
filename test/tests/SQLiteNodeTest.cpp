@@ -1082,6 +1082,14 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
             return;
         }
         SQLite::hctreeExperimentalMode = true;
+        for (const bool parallel : {false, true}) {
+            SQLite::parallelCommits = parallel;
+            checkFollowerJournalGap(parallel);
+        }
+    }
+
+    void checkFollowerJournalGap(bool parallel)
+    {
         BedrockTester files({}, {}, 0, 0, 0, false);
         auto pool = make_shared<SQLitePool>(0, files.getArg("-db"), 1000, 5000, 0, 0, true);
         SQLite& db = pool->getBase();
@@ -1099,10 +1107,29 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         SData transaction("TRANSACTION");
         transaction["ID"] = to_string(commitCount + 2);
         transaction["Snapshot"] = to_string(commitCount);
-        transaction["CommitCount"] = transaction["ID"];
+        transaction["CommitCount"] = to_string(commitCount);
         transaction["Hash"] = "";
         transaction["NewHash"] = "";
         follower._onMESSAGE(leader, transaction);
+        if (!parallel) {
+            {
+                lock_guard lock(follower._replicateMutex);
+                EXPECT_TRUE(follower._replicateQueue.contains(commitCount + 2));
+                EXPECT_TRUE(follower._nextReplication() == follower._replicateQueue.end());
+                EXPECT_TRUE(follower._inFlightCommitIDs.empty());
+                EXPECT_FALSE(db.getCommit(commitCount + 2));
+            }
+            transaction["ID"] = to_string(commitCount + 1);
+            transaction["CommitCount"] = to_string(commitCount + 2);
+            follower._onMESSAGE(leader, transaction);
+            unique_lock lock(follower._replicateMutex);
+            ASSERT_TRUE(follower._replicateCV.wait_for(lock, 5s, [&]() {
+                return follower._replicateQueue.empty();
+            }));
+            EXPECT_EQUAL(db.getCommitCount(), commitCount + 2);
+            EXPECT_EQUAL(db.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(commitCount + 2)), to_string(commitCount));
+            return;
+        }
         {
             unique_lock<mutex> lock(follower._replicateMutex);
             ASSERT_TRUE(follower._replicateCV.wait_for(lock, chrono::seconds(5), [&]() {
@@ -1112,6 +1139,7 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         }
         ASSERT_FALSE(db.getCommit(commitCount + 1));
         ASSERT_TRUE(db.getCommit(commitCount + 2));
+        EXPECT_EQUAL(db.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(commitCount + 2)), to_string(commitCount));
 
         // Losing the leader makes the follower stop following and discard the journal tail.
         follower._onDisconnect(leader);
