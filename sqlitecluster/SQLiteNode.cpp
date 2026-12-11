@@ -201,7 +201,7 @@ void SQLiteNode::_enqueueReplication(SQLitePeer* peer, SData message)
         }
         inserted = info.commitID > _db.getCommitCount() &&
             _replicateQueue.try_emplace(info.commitID, peer, move(message)).second;
-        if (inserted && _db.isExperimentalHCTree()) {
+        if (inserted && _useParallelReplication()) {
             _replicationDependencies.emplace(info.hctJournalSnapshotID, info.commitID);
         }
     }
@@ -215,6 +215,11 @@ void SQLiteNode::_enqueueReplication(SQLitePeer* peer, SData message)
     _replicateCV.notify_one();
 }
 
+bool SQLiteNode::_useParallelReplication() const
+{
+    return _db.isExperimentalHCTree() && SQLite::parallelCommits;
+}
+
 SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
 {
     const auto exitTime = _replicateThreadShouldExitTime.load();
@@ -222,9 +227,7 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         return _replicateQueue.end();
     }
     const SQLite::CommitID contiguous = _db.getCommitCount();
-    const auto state = _state.load();
-    const bool catchingUp = state == SQLiteNodeState::SYNCHRONIZING || state == SQLiteNodeState::SUBSCRIBING;
-    if (!_db.isExperimentalHCTree() || (catchingUp && !SQLite::parallelCommits)) {
+    if (!_useParallelReplication()) {
         const auto first = _replicateQueue.begin();
         if (!_inFlightCommitIDs.empty() || first == _replicateQueue.end()) {
             return _replicateQueue.end();
@@ -251,7 +254,7 @@ void SQLiteNode::_startReplication()
         return;
     }
     try {
-        const size_t count = _db.isExperimentalHCTree() ? PARALLEL_REPLICATION_THREADS : 1;
+        const size_t count = _useParallelReplication() ? PARALLEL_REPLICATION_THREADS : 1;
         for (size_t i = 0; i < count; ++i) {
             _replicateThreads.emplace_back(&SQLiteNode::_replicate, this, i);
         }
@@ -539,7 +542,7 @@ void SQLiteNode::_sendOutstandingTransactions()
         transaction["ID"] = to_string(id);
         transaction["NewCount"] = transaction["ID"];
         transaction["NewHash"] = i.second.hash;
-        transaction["Snapshot"] = to_string(_db.useParallelLeaderCommits() ? i.second.snapshot : id - 1);
+        transaction["Snapshot"] = to_string(i.second.snapshot);
         transaction["leaderSendTime"] = sendTime;
         transaction.content = move(i.second.query);
 

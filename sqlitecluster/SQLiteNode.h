@@ -234,6 +234,7 @@ private:
 
     // Called with _replicateMutex held. Only commits whose required snapshots are already present are allowed to
     // use a replication thread.
+    bool _useParallelReplication() const;
     ReplicationQueue::iterator _nextReplication();
 
     // Handlers for transaction messages.
