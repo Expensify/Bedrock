@@ -66,9 +66,8 @@ private:
 
     void postProcessCommand(unique_ptr<BedrockCommand>& command, bool isBlockingCommitThread);
 
-    // If the remaining time until timeout is greater than timeoutMS, then the command timeout will be decreased to timeoutMS,
-    // otherwise, nothing happens
-    void decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, uint64_t timeoutMS);
+    // If the command has more than `timeout` left, its timeout is decreased to `timeout` from now. Otherwise nothing happens.
+    void decreaseCommandTimeout(unique_ptr<BedrockCommand>& command, chrono::milliseconds timeout);
 
     // Gets the amount of time remaining until this command times out. This is the difference between the command's
     // 'timeout' value (or the default timeout, if not set) and the time the command was initially scheduled to run. If
