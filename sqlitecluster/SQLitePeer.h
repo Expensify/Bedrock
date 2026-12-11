@@ -94,6 +94,8 @@ public:
     atomic<SQLiteNodeState> state;
     atomic<Response> standupResponse;
     atomic<bool> subscribed;
+    // The sync thread sends this subscriber live transactions only above its final catch-up range.
+    uint64_t liveAfterID = 0;
     atomic<string> version;
     atomic<uint64_t> lastPingTime;
 

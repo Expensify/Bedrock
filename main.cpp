@@ -257,7 +257,7 @@ int main(int argc, char* argv[])
         cout << "-journalDeleterBatchSize <#rows>  Number of journal rows the background deleter removes per pass, 0 to pause trimming (default 10)"
         << endl;
         cout << "-hctreeExperimentalMode        Enable experimental HC-Tree features" << endl;
-        cout << "-parallelCommits               Enable concurrent leader commits, native live dependencies, and parallel follower replay on experimental HC-Tree nodes" << endl;
+        cout << "-parallelCommits               Enable parallel leader commits with completion-order broadcasts and parallel follower replay on experimental HC-Tree nodes" << endl;
         cout << "-maxOutstandingWALFrames <#frames>  Close the public command port above this many outstanding WAL frames, 0 to disable (default 200000)"
         << endl;
         cout << "-checkpointMode <mode>      Accepts PASSIVE|FULL|RESTART|TRUNCATE, which is the value passed to https://www.sqlite.org/c3ref/wal_checkpoint_v2.html" << endl;

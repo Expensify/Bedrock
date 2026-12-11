@@ -112,6 +112,14 @@ struct HCTreeJournalModeTest : tpunit::TestFixture
         ASSERT_EQUAL(responses.front()["commitCount"], to_string(before + 2));
         ASSERT_EQUAL(commitCount(leader), before);
 
+        const string earlyEntry = "SELECT COUNT(*) FROM hct_journal WHERE cid = " + SQ(before + 2) + ";";
+        const auto deadline = chrono::steady_clock::now() + 5s;
+        while (successor.readDB(earlyEntry) == "0" && chrono::steady_clock::now() < deadline) {
+            usleep(10'000);
+        }
+        ASSERT_EQUAL(successor.readDB(earlyEntry), "1");
+        ASSERT_EQUAL(commitCount(successor), before);
+
         // The STANDINGDOWN notification releases the paused commit during the real role transition.
         SData demote("SetPriority");
         demote["priority"] = "50";

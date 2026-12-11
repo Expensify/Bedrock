@@ -2172,46 +2172,51 @@ void SQLite::SharedData::initializeCommitState(const CommitState& state)
     lastCommittedHash = state.hash;
 }
 
-template<typename Iterator, typename GetHash>
-Iterator SQLite::SharedData::advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash)
+void SQLite::SharedData::recordCommit(CommitID id, const string& hash)
 {
-    CommitID contiguous = commitCount;
-    while (first != end && first->first == contiguous + 1) {
-        contiguous = first->first;
-        const string& hash = invoke(getHash, first->second);
-        if (!hash.empty()) {
-            hashCommitID = contiguous;
-            lastCommittedHash = hash;
-        }
-        ++first;
+    SASSERT(id > commitCount);
+    if (id != commitCount + 1) {
+        SASSERT(_outOfOrderCommits.emplace(id, hash).second);
+        return;
     }
+    CommitID contiguous = id;
+    if (!hash.empty()) {
+        hashCommitID = id;
+        lastCommittedHash = hash;
+    }
+    auto next = _outOfOrderCommits.begin();
+    while (next != _outOfOrderCommits.end() && next->first == contiguous + 1) {
+        contiguous = next->first;
+        if (!next->second.empty()) {
+            hashCommitID = contiguous;
+            lastCommittedHash = next->second;
+        }
+        ++next;
+    }
+    _outOfOrderCommits.erase(_outOfOrderCommits.begin(), next);
     commitCount = contiguous;
-    return first;
 }
 
 void SQLite::SharedData::recordLocalCommit(CommitID id, CommittedTransaction transaction)
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
-    SASSERT(id > commitCount);
-    auto [it, inserted] = _committedTransactions.emplace(id, move(transaction));
-    SASSERT(inserted);
-    advanceContiguousCommits(it, _committedTransactions.end(), &CommittedTransaction::hash);
+    recordCommit(id, transaction.hash);
+    _committedTransactions.emplace_back(id, move(transaction));
 }
 
 void SQLite::SharedData::recordReplicationCommit(uint64_t commitID, const string& commitHash)
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
-    SASSERT(commitID > commitCount);
-    SASSERT(_outOfOrderCommits.emplace(commitID, commitHash).second);
-    const auto firstGap = advanceContiguousCommits(_outOfOrderCommits.begin(), _outOfOrderCommits.end(), identity{});
-    _outOfOrderCommits.erase(_outOfOrderCommits.begin(), firstGap);
+    recordCommit(commitID, commitHash);
 }
 
 void SQLite::SharedData::discardOutOfOrderCommits()
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     _outOfOrderCommits.clear();
-    _committedTransactions.erase(_committedTransactions.upper_bound(commitCount), _committedTransactions.end());
+    erase_if(_committedTransactions, [&](const auto& entry) {
+        return entry.first > commitCount;
+    });
 }
 
 SQLite::CommitState SQLite::SharedData::getCommitState() const
@@ -2224,14 +2229,7 @@ SQLite::CommittedTransactions SQLite::SharedData::popCommittedTransactions()
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     CommittedTransactions result;
-    const CommitID contiguous = commitCount;
-    if (_committedTransactions.empty() || _committedTransactions.rbegin()->first <= contiguous) {
-        result.swap(_committedTransactions);
-    } else {
-        while (_committedTransactions.begin()->first <= contiguous) {
-            result.insert(result.end(), _committedTransactions.extract(_committedTransactions.begin()));
-        }
-    }
+    result.swap(_committedTransactions);
     return result;
 }
 
