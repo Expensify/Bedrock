@@ -9,9 +9,11 @@
 #include "BedrockConflictManager.h"
 #include "BedrockJournalDeleter.h"
 #include "BedrockBlockingCommandQueue.h"
+#include "BedrockMetricPlugin.h"
 
 class SQLitePeer;
 class BedrockCore;
+class BedrockMetricRouter;
 
 class BedrockServer : public SQLiteServer {
 public:
@@ -279,6 +281,9 @@ private:
     // Expose the DB pool to plugins.
     shared_ptr<SQLitePool> getDBPool();
 
+    // Record an observation in all configured metric exporters.
+    void recordMetric(const Metric& metric);
+
 private:
     // The name of the sync thread.
     static constexpr auto _syncThreadName = "sync";
@@ -313,7 +318,8 @@ private:
     atomic<bool> _isCommandPortLikelyBlocked;
 
     // This is a map of open listening ports to the plugin objects that created them.
-    map<unique_ptr<Port>, BedrockPlugin*> _portPluginMap;
+    map<unique_ptr<Port>, BedrockPortPlugin*> _portPluginMap;
+    map<unique_ptr<Port>, BedrockMetricPlugin*> _metricPortPluginMap;
 
     // The server version. This may be fake if the arguments contain a `versionOverride` value.
     string _version;
@@ -365,6 +371,9 @@ private:
     // SStandaloneHTTPSManager for communication between SQLiteNodes for anything other than cluster state and
     // synchronization.
     shared_ptr<SQLiteClusterMessenger> _clusterMessenger;
+
+    map<string, shared_ptr<BedrockMetricPlugin>> metricPlugins;
+    shared_ptr<BedrockMetricRouter> _metricRouter;
 
     // Functions for checking for and responding to status and control commands.
     bool _isStatusCommand(const unique_ptr<BedrockCommand>& command);

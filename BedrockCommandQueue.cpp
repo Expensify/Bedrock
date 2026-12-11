@@ -1,4 +1,5 @@
 #include <BedrockCommandQueue.h>
+#include <BedrockMetrics.h>
 
 void BedrockCommandQueue::startTiming(unique_ptr<BedrockCommand>& command)
 {
@@ -11,22 +12,27 @@ void BedrockCommandQueue::stopTiming(unique_ptr<BedrockCommand>& command)
 }
 
 BedrockCommandQueue::BedrockCommandQueue() :
-    _startFunction(startTiming), _endFunction(stopTiming)
+    _startFunction(startTiming), _endFunction(stopTiming), _metricName("bedrock.workerQueue")
 {
 }
 
 BedrockCommandQueue::BedrockCommandQueue(
     function<void(unique_ptr<BedrockCommand>& item)> startFunction,
-    function<void(unique_ptr<BedrockCommand>& item)> endFunction
-) : _startFunction(move(startFunction)), _endFunction(move(endFunction))
+    function<void(unique_ptr<BedrockCommand>& item)> endFunction,
+    const string& metricName
+) : _startFunction(move(startFunction)), _endFunction(move(endFunction)), _metricName(metricName)
 {
 }
 
 void BedrockCommandQueue::clear()
 {
-    lock_guard<decltype(_queueMutex)> lock(_queueMutex);
-    _queue.clear();
-    _lookupByTimeout.clear();
+    {
+        lock_guard<decltype(_queueMutex)> lock(_queueMutex);
+        _queue.clear();
+        _lookupByTimeout.clear();
+        _metricDepth = 0;
+    }
+    _recordDepth("");
 }
 
 bool BedrockCommandQueue::empty()
@@ -47,7 +53,11 @@ unique_ptr<BedrockCommand> BedrockCommandQueue::get(uint64_t waitUS, bool loggin
 
     // If there's already work in the queue, just return some.
     try {
-        return _dequeue();
+        auto command = _dequeue();
+        _metricDepth--;
+        queueLock.unlock();
+        _recordDepth("dequeue");
+        return command;
     } catch (const out_of_range& e) {
         // Nothing available.
     }
@@ -64,7 +74,11 @@ unique_ptr<BedrockCommand> BedrockCommandQueue::get(uint64_t waitUS, bool loggin
                 SINFO("[performance] Notified or timed out, trying to return work.");
             }
             try {
-                return _dequeue();
+                auto command = _dequeue();
+                _metricDepth--;
+                queueLock.unlock();
+                _recordDepth("dequeue");
+                return command;
             } catch (const out_of_range& e) {
                 // Still nothing available.
             }
@@ -84,7 +98,11 @@ unique_ptr<BedrockCommand> BedrockCommandQueue::get(uint64_t waitUS, bool loggin
         while (true) {
             _queueCondition.wait(queueLock);
             try {
-                return _dequeue();
+                auto command = _dequeue();
+                _metricDepth--;
+                queueLock.unlock();
+                _recordDepth("dequeue");
+                return command;
             } catch (const out_of_range& e) {
                 // Nothing yet, loop again.
             }
@@ -99,27 +117,32 @@ void BedrockCommandQueue::push(unique_ptr<BedrockCommand>&& command)
 
 void BedrockCommandQueue::push(unique_ptr<BedrockCommand>&& command, Scheduled time)
 {
-    lock_guard<decltype(_queueMutex)> lock(_queueMutex);
-    Timeout timeout = command->timeout();
-    _startFunction(command);
-    _lookupByTimeout.insert(make_pair(timeout, time));
-    _queue.emplace(time, ItemTimeoutPair(move(command), timeout));
-    _queueCondition.notify_one();
+    {
+        lock_guard<decltype(_queueMutex)> lock(_queueMutex);
+        Timeout timeout = command->timeout();
+        _startFunction(command);
+        _lookupByTimeout.insert(make_pair(timeout, time));
+        _queue.emplace(time, ItemTimeoutPair(move(command), timeout));
+        _metricDepth++;
+        _queueCondition.notify_one();
+    }
+    _recordDepth("enqueue");
 }
 
 list<unique_ptr<BedrockCommand>> BedrockCommandQueue::getAll()
 {
-    lock_guard<decltype(_queueMutex)> lock(_queueMutex);
     list<unique_ptr<BedrockCommand>> items;
-
-    for (auto& entry : _queue) {
-        _endFunction(entry.second.item);
-        items.emplace_back(move(entry.second.item));
+    {
+        lock_guard<decltype(_queueMutex)> lock(_queueMutex);
+        for (auto& entry : _queue) {
+            _endFunction(entry.second.item);
+            items.emplace_back(move(entry.second.item));
+        }
+        _queue.clear();
+        _lookupByTimeout.clear();
+        _metricDepth = 0;
     }
-
-    _queue.clear();
-    _lookupByTimeout.clear();
-
+    _recordDepth("");
     return items;
 }
 
@@ -144,8 +167,20 @@ void BedrockCommandQueue::abandonFutureCommands(int msInFuture)
     size_t numberToErase = distance(it, _queue.end());
     if (numberToErase) {
         _queue.erase(it, _queue.end());
+        _metricDepth -= numberToErase;
         SINFO("Erased " << numberToErase << " commands scheduled more than " << msInFuture << "ms in the future.");
     }
+    queueLock.unlock();
+    _recordDepth("");
+}
+
+void BedrockCommandQueue::_recordDepth(const string& operation)
+{
+    if (!operation.empty()) {
+        GlobalRecordMetric(Metric{.name = _metricName + "." + operation, .type = MetricType::Counter, .value = 1});
+    }
+    GlobalRecordMetric(Metric{.name = _metricName + ".depth", .type = MetricType::Gauge,
+                              .value = (double) _metricDepth.load()});
 }
 
 unique_ptr<BedrockCommand> BedrockCommandQueue::_dequeue()
