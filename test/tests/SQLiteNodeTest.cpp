@@ -1313,6 +1313,27 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         EXPECT_EQUAL(replica.getCommitCount(), base + 3);
         EXPECT_EQUAL(replica.getCommittedHash(), db.getCommittedHash());
         EXPECT_EQUAL(replica.read("SELECT COUNT(*) FROM broadcast;"), "3");
+
+        // The stalled peer catches up through the next commit before the leader broadcasts it.
+        source._onDisconnect(stalled);
+        stalled->reset();
+        stalledSocket = attach(stalled);
+        ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (4);"), SQLITE_OK);
+        source._onMESSAGE(stalled, source._addPeerHeaders(SData("SUBSCRIBE")));
+        ASSERT_TRUE(stalled->subscribed);
+        ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (5);"), SQLITE_OK);
+        source._sendOutstandingTransactions();
+
+        messages = takeMessages(*existingSocket);
+        ASSERT_EQUAL(messages.size(), 2ul);
+        EXPECT_EQUAL(messages[0].calcU64("ID"), base + 4);
+        EXPECT_EQUAL(messages[1].calcU64("ID"), base + 5);
+        messages = takeMessages(*stalledSocket);
+        ASSERT_EQUAL(messages.size(), 2ul);
+        EXPECT_EQUAL(messages[0].methodLine, "SUBSCRIPTION_APPROVED");
+        EXPECT_EQUAL(messages[0].calcU64("NumCommits"), 0ull);
+        EXPECT_EQUAL(messages[1].methodLine, "TRANSACTION");
+        EXPECT_EQUAL(messages[1].calcU64("ID"), base + 5);
     }
 } __SQLiteNodeBroadcastTest;
 
