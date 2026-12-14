@@ -250,8 +250,8 @@ private:
     // Stores the `CommandPortBlocked` header from a LOGIN or STATE message on the peer.
     void _updatePeerCommandPortBlocked(SQLitePeer* peer, const SData& message);
 
-    // A single replication thread serially applies replicated commits, except experimental
-    //  HC-Tree nodes use up to 16 threads.
+    // Only experimental HC-Tree nodes with -parallelCommits use up to 16 replication threads.
+    // All other nodes apply replicated commits serially on one thread.
     void _replicate(size_t threadID);
     void _startReplication();
     void _stopReplication();
