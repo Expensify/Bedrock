@@ -6,6 +6,7 @@
 #include <sqlitecluster/SQLitePeer.h>
 #include <sqlitecluster/SQLiteServer.h>
 #include <test/lib/BedrockTester.h>
+#include <test/lib/CommitPause.h>
 
 #include <unistd.h>
 #include <cstring>
@@ -1156,22 +1157,6 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
     {
     }
 
-    struct Pause
-    {
-        promise<void> assigned;
-        promise<void> release;
-
-        static int trace(unsigned, void* ctx, void* statement, void*)
-        {
-            if (SIEquals(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)), "COMMIT")) {
-                auto& pause = *static_cast<Pause*>(ctx);
-                pause.assigned.set_value();
-                pause.release.get_future().wait_for(10s);
-            }
-            return 0;
-        }
-    };
-
     static vector<SData> takeMessages(STCPManager::Socket& socket)
     {
         string wire = socket.sendBufferCopy();
@@ -1239,13 +1224,13 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         const auto base = db.getCommitCount();
         ASSERT_EQUAL(replica.getCommitCount(), base);
 
-        Pause pause;
+        CommitPause pause;
         auto first = async(launch::async, [&]() {
             SQLite writer(db);
-            sqlite3_trace_v2(writer.getDBHandle(), SQLITE_TRACE_PROFILE, Pause::trace, &pause);
+            sqlite3_trace_v2(writer.getDBHandle(), SQLITE_TRACE_PROFILE, CommitPause::trace, &pause);
             return write(writer, "INSERT INTO broadcast VALUES (1);");
         });
-        ASSERT_TRUE(pause.assigned.get_future().wait_for(5s) == future_status::ready);
+        ASSERT_TRUE(pause.atCommit.get_future().wait_for(5s) == future_status::ready);
         ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (2);"), SQLITE_OK);
         source._sendOutstandingTransactions();
         messages = takeMessages(*existingSocket);
@@ -1260,8 +1245,9 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         source._sendOutstandingTransactions();
         EXPECT_TRUE(joiningSocket->sendBufferEmpty());
         EXPECT_FALSE(joining->subscribed);
-        pause.release.set_value();
+        pause.resume.set_value();
         ASSERT_EQUAL(first.get(), SQLITE_OK);
+        EXPECT_FALSE(pause.timedOut);
         source._sendOutstandingTransactions();
 
         messages = takeMessages(*joiningSocket);
