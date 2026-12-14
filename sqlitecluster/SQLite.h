@@ -557,7 +557,9 @@ private:
     // Initializers to support RAII-style allocation in constructors.
     static string initializeFilename(const string& filename);
     static bool validateDBFormat(const string& filename, bool hctree);
-    static sqlite3* initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree);
+
+    // `isInitialConnection` is true for the first connection to the database, and false for connections copied from it.
+    static sqlite3* initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree, bool isInitialConnection);
     static vector<string> initializeJournal(sqlite3* db, int minJournalTables, bool hctree);
     static void initializeHCTreeJournal(sqlite3* db, const vector<string>& journalNames);
     void commonConstructorInitialization(bool hctree = false);
