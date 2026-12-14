@@ -85,7 +85,7 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         EXPECT_EQUAL(db.getCommitCount(), before.commitCount);
         EXPECT_EQUAL(db.getCommittedHash(), before.hash);
         const auto early = db.popCommittedTransactions();
-        EXPECT_EQUAL(early.size(), 1ul);
+        ASSERT_EQUAL(early.size(), 1ul);
 
         // Both a blocking transaction and the final stand-down flush must wait for the missing CID.
         promise<void> waiting;
@@ -122,7 +122,6 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         ASSERT_EQUAL(firstID, before.commitCount + 1);
         const auto transactions = db.popCommittedTransactions();
         ASSERT_EQUAL(transactions.size(), 1ul);
-        ASSERT_EQUAL(early.size(), 1ul);
         EXPECT_EQUAL(early.front().first, secondID);
         EXPECT_EQUAL(transactions.front().first, firstID);
         EXPECT_EQUAL(transactions.front().second.hash.empty(), conflict);
