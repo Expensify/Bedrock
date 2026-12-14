@@ -1187,8 +1187,8 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         TestServer server;
         atomic<int> priority{1};
         atomic<uint64_t> maxFrames{0};
-        SQLiteNode source(server, sourcePool, "source", "", "localhost:15555?nodeName=wal,localhost:16666?nodeName=joiner",
-                          priority, maxFrames, 1000000000, "1.0");
+        const string peers = "localhost:15555?nodeName=wal,localhost:16666?nodeName=joiner,localhost:18888?nodeName=stalled";
+        SQLiteNode source(server, sourcePool, "source", "", peers, priority, maxFrames, 1000000000, "1.0");
         SQLiteNode wal(server, walPool, "wal", "", "localhost:17777?nodeName=source", priority, maxFrames, 1000000000, "1.0");
         source._changeState(SQLiteNodeState::LEADING);
         wal._changeState(SQLiteNodeState::SUBSCRIBING);
@@ -1241,14 +1241,27 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         EXPECT_EQUAL(replica.getCommitCount(), base);
 
         source._onMESSAGE(joining, subscribe);
+
+        // Fill a second joiner's buffer so the next live commit exceeds its limit while the gap is open.
+        auto* stalled = source.getPeerByName("stalled");
+        auto* stalledSocket = attach(stalled);
+        source._onMESSAGE(stalled, subscribe);
+        ASSERT_TRUE(source._pendingSubscriptions.contains(stalled));
+        source._pendingSubscriptions.at(stalled).live.resize(SQLiteNode::MAX_REPLICATION_AHEAD);
         ASSERT_EQUAL(write(db, "INSERT INTO broadcast VALUES (3);"), SQLITE_OK);
         source._sendOutstandingTransactions();
+        EXPECT_FALSE(stalled->loggedIn);
+        EXPECT_FALSE(stalled->connected());
+        EXPECT_FALSE(stalled->subscribed);
+        EXPECT_FALSE(source._pendingSubscriptions.contains(stalled));
         EXPECT_TRUE(joiningSocket->sendBufferEmpty());
         EXPECT_FALSE(joining->subscribed);
         pause.resume.set_value();
         ASSERT_EQUAL(first.get(), SQLITE_OK);
         EXPECT_FALSE(pause.timedOut);
         source._sendOutstandingTransactions();
+        EXPECT_TRUE(stalledSocket->sendBufferEmpty());
+        EXPECT_FALSE(stalled->subscribed);
 
         messages = takeMessages(*joiningSocket);
         ASSERT_EQUAL(messages.size(), 2ul);
