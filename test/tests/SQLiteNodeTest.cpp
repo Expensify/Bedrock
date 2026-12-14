@@ -1114,6 +1114,7 @@ struct SQLiteNodeJournalRollbackTest : tpunit::TestFixture
         if (!parallel) {
             {
                 lock_guard lock(follower._replicateMutex);
+                EXPECT_EQUAL(follower._replicateThreads.size(), 1);
                 EXPECT_TRUE(follower._replicateQueue.contains(commitCount + 2));
                 EXPECT_TRUE(follower._nextReplication() == follower._replicateQueue.end());
                 EXPECT_TRUE(follower._inFlightCommitIDs.empty());
