@@ -2,6 +2,7 @@
 #include <libstuff/libstuff.h>
 #include <sqlitecluster/SQLite.h>
 #include <test/lib/BedrockTester.h>
+#include <test/lib/CommitPause.h>
 #include <unistd.h>
 
 struct HCTreeLeaderCommitTest : tpunit::TestFixture
@@ -9,24 +10,6 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
     HCTreeLeaderCommitTest() : tpunit::TestFixture("HCTreeLeaderCommit", TEST(HCTreeLeaderCommitTest::parallelCommits))
     {
     }
-
-    struct CommitPause
-    {
-        promise<void> atCommit;
-        promise<void> resume;
-        bool timedOut = false;
-
-        static int trace(unsigned, void* context, void* statement, void*)
-        {
-            if (SIEquals(sqlite3_sql(static_cast<sqlite3_stmt*>(statement)), "COMMIT")) {
-                // SQLite has assigned the CID, but the committing handle hasn't returned it to Bedrock yet.
-                auto& pause = *static_cast<CommitPause*>(context);
-                pause.atCommit.set_value();
-                pause.timedOut = pause.resume.get_future().wait_for(5s) != future_status::ready;
-            }
-            return 0;
-        }
-    };
 
     void checkGap(bool conflict)
     {
@@ -84,7 +67,8 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         EXPECT_EQUAL(secondID, before.commitCount + 2);
         EXPECT_EQUAL(db.getCommitCount(), before.commitCount);
         EXPECT_EQUAL(db.getCommittedHash(), before.hash);
-        EXPECT_TRUE(db.popCommittedTransactions().empty());
+        const auto early = db.popCommittedTransactions();
+        ASSERT_EQUAL(early.size(), 1ul);
 
         // Both a blocking transaction and the final stand-down flush must wait for the missing CID.
         promise<void> waiting;
@@ -120,13 +104,15 @@ struct HCTreeLeaderCommitTest : tpunit::TestFixture
         EXPECT_TRUE(blocking.get());
         ASSERT_EQUAL(firstID, before.commitCount + 1);
         const auto transactions = db.popCommittedTransactions();
-        ASSERT_EQUAL(transactions.size(), 2ul);
-        EXPECT_EQUAL(transactions.at(firstID).hash.empty(), conflict);
-        EXPECT_EQUAL(transactions.at(firstID).query.empty(), conflict);
+        ASSERT_EQUAL(transactions.size(), 1ul);
+        EXPECT_EQUAL(early.front().first, secondID);
+        EXPECT_EQUAL(transactions.front().first, firstID);
+        EXPECT_EQUAL(transactions.front().second.hash.empty(), conflict);
+        EXPECT_EQUAL(transactions.front().second.query.empty(), conflict);
         EXPECT_EQUAL(db.getCommitCount(), secondID);
-        EXPECT_EQUAL(db.getCommittedHash(), transactions.at(secondID).hash);
-        EXPECT_TRUE(transactions.at(secondID).snapshot <= before.commitCount);
-        EXPECT_EQUAL(db.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(secondID)), to_string(transactions.at(secondID).snapshot));
+        EXPECT_EQUAL(db.getCommittedHash(), early.front().second.hash);
+        EXPECT_TRUE(early.front().second.snapshot <= before.commitCount);
+        EXPECT_EQUAL(db.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(secondID)), to_string(early.front().second.snapshot));
         EXPECT_TRUE(db.popCommittedTransactions().empty());
         if (conflict) {
             ASSERT_TRUE(db.beginTransaction());

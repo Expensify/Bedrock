@@ -213,7 +213,7 @@ private:
         string hash;
         HCTJournalSnapshotID snapshot;
     };
-    using CommittedTransactions = map<CommitID, CommittedTransaction>;
+    using CommittedTransactions = vector<pair<CommitID, CommittedTransaction>>;
 
     // Finalizes the payload, inserting it here when using a legacy journal. No additional writes are allowed.
     // A native HC-Tree leader returns transactionID zero here; commit() supplies the CID allocated by SQLite.
@@ -536,8 +536,7 @@ public:
 
 private:
         CommittedTransactions _committedTransactions;
-        template<typename Iterator, typename GetHash>
-        Iterator advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash);
+        void recordCommit(CommitID id, const string& hash);
 
         // Map of commit ID to hash for non-contiguous commits passed the commitCount that are waiting on earlier commits to arrive.
         // Commits are automatically removed from the beginning when they become part of the contiguous journal.
