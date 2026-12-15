@@ -139,7 +139,6 @@ SQLiteNode::SQLiteNode(SQLiteServer& server, const shared_ptr<SQLitePool>& dbPoo
     _db(dbPool->getBase()),
     _dbPool(dbPool),
     _isShuttingDown(false),
-    _lastSentTransactionID(0),
     _leadPeer(nullptr),
     _priority(-1),
     _server(server),
@@ -531,32 +530,80 @@ uint64_t SQLiteNode::getOutstandingFramesToCheckpoint() const
 void SQLiteNode::_sendOutstandingTransactions()
 {
     auto transactions = _db.popCommittedTransactions();
-    if (transactions.empty()) {
-        // Nothing to do.
+    if (transactions.empty() && _pendingSubscriptions.empty()) {
         return;
     }
     string sendTime = to_string(STimeNow());
     for (auto& i : transactions) {
         uint64_t id = i.first;
-        if (id <= _lastSentTransactionID) {
-            SALERT("Already sent a transaction in committed transaction list");
-            continue;
-        }
         // Every transaction we send has already committed here, so it goes out as a single TRANSACTION that the
         // follower applies and commits on its own.
         SData transaction("TRANSACTION");
         transaction["ID"] = to_string(id);
         transaction["NewCount"] = transaction["ID"];
         transaction["NewHash"] = i.second.hash;
-        transaction["Snapshot"] = to_string(_db.useParallelLeaderCommits() ? i.second.snapshot : id - 1);
+        transaction["Snapshot"] = to_string(i.second.snapshot);
         transaction["leaderSendTime"] = sendTime;
         transaction.content = move(i.second.query);
 
         // Allows us to easily figure out how far behind followers are by analyzing the logs.
         SINFO("Sending transaction " << id << " to followers");
-        _sendToAllPeers(transaction, true); // subscribed only
-        _lastSentTransactionID = id;
+        const SData withHeaders = _addPeerHeaders(transaction);
+        for (auto* peer : _peerList) {
+            if (!peer->forked && peer->subscribed && id > peer->liveAfterID) {
+                peer->sendMessage(withHeaders);
+            }
+        }
+        for (auto it = _pendingSubscriptions.begin(); it != _pendingSubscriptions.end();) {
+            auto& pending = it->second;
+            if (id > pending.through) {
+                // A slow join must not retain an unbounded copy of the live stream.
+                pending.payloadBytes += transaction.content.size();
+                if (pending.live.size() >= MAX_REPLICATION_AHEAD || pending.payloadBytes > 64 * 1024 * 1024) {
+                    _reconnectPeer(it->first);
+                    it = _pendingSubscriptions.erase(it);
+                    continue;
+                }
+                pending.live.push_back(transaction);
+            }
+            ++it;
+        }
+        _highestBroadcastID = max(_highestBroadcastID, id);
     }
+    for (auto it = _pendingSubscriptions.begin(); it != _pendingSubscriptions.end();) {
+        auto* peer = it->first;
+        const auto& pending = it->second;
+        if (peer->forked || !peer->loggedIn || STimeNow() >= pending.deadline) {
+            _reconnectPeer(peer);
+        } else if (_db.getCommitCount() < pending.through) {
+            ++it;
+            continue;
+        } else {
+            try {
+                _finishSubscription(peer, pending);
+            } catch (const SException& e) {
+                PWARN("Failed final synchronization: " << e.what());
+                _reconnectPeer(peer);
+            }
+        }
+        it = _pendingSubscriptions.erase(it);
+    }
+}
+
+void SQLiteNode::_finishSubscription(SQLitePeer* peer, const PendingSubscription& subscription)
+{
+    SData response("SUBSCRIPTION_APPROVED");
+    _queueSynchronize(this, peer, _db, response, true, RECV_TIMEOUT / 2, &subscription);
+    _sendToPeer(peer, response);
+    if (response.isSet("hashMismatchNumber")) {
+        _reconnectPeer(peer);
+        return;
+    }
+    for (const auto& message : subscription.live) {
+        _sendToPeer(peer, message);
+    }
+    peer->liveAfterID = subscription.through;
+    peer->subscribed = true;
 }
 
 list<STable> SQLiteNode::getPeerInfo() const
@@ -1379,6 +1426,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                     // go SEARCHING, we reset its accumulated state.  Specifically, we mark it is no longer being
                     // "subscribed".
                     peer->subscribed = false;
+                    _pendingSubscriptions.erase(peer);
                 } else if (to == SQLiteNodeState::STANDINGUP) {
                     _sendStandupResponse(peer, message);
                 }
@@ -1514,26 +1562,24 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 STHROW(e.what());
             }
         } else if (SIEquals(message.methodLine, "SUBSCRIBE")) {
-            // SUBSCRIBE: Sent by a node in the WAITING state to the current leader to begin FOLLOWING. Respond
-            // SUBSCRIPTION_APPROVED with any COMMITs that the subscribing peer lacks (for example, any commits that have
-            // occurred after it completed SYNCHRONIZING but before this SUBSCRIBE was received). Tag this peer as
-            // "subscribed" for use in the LEADING and STANDINGDOWN update loops. Finally, if there is an outstanding
-            // distributed transaction being processed, send it to this new follower.
+            // Register a fixed boundary on the same thread that broadcasts live commits. IDs through the
+            // boundary come only from history; later broadcasts are buffered until approval is queued.
             if (_state != SQLiteNodeState::LEADING) {
                 STHROW("not leading");
             }
-            PINFO("Received SUBSCRIBE, accepting new follower");
-            SData response("SUBSCRIPTION_APPROVED");
-
-            // We send every remaining commit that the node doesn't have, but we set a timeout on the query that gathers these to half the
-            // maximum time limit that will cause this node to be disconnected from the cluster.
-            uint64_t start = STimeNow();
-            _queueSynchronize(this, peer, _db, response, true, RECV_TIMEOUT / 2);
-            uint64_t end = STimeNow();
-            SINFO("Final commits for SUBSCRIPTION_APPROVED queried in " << ((end - start) / 1000) << "ms.");
-            _sendToPeer(peer, response);
-            SASSERTWARN(!peer->subscribed);
-            peer->subscribed = true;
+            if (peer->subscribed || _pendingSubscriptions.contains(peer)) {
+                STHROW("already subscribing or subscribed");
+            }
+            const uint64_t from = message.calcU64("CommitCount");
+            if (from > _db.getCommitCount()) {
+                STHROW("you have more data than me");
+            }
+            PendingSubscription subscription{{from, hashCommitID, message["Hash"]}, max(from, _highestBroadcastID), STimeNow() + RECV_TIMEOUT, {}};
+            if (_db.getCommitCount() >= subscription.through) {
+                _finishSubscription(peer, subscription);
+            } else {
+                _pendingSubscriptions.emplace(peer, move(subscription));
+            }
         } else if (SIEquals(message.methodLine, "SUBSCRIPTION_APPROVED")) {
             // SUBSCRIPTION_APPROVED: Sent by a follower's new leader to complete the subscription process. Includes zero or
             // more COMMITS that should be immediately applied to the database.
@@ -1648,6 +1694,7 @@ void SQLiteNode::_onConnect(SQLitePeer* peer)
 void SQLiteNode::_onDisconnect(SQLitePeer* peer)
 {
     SASSERT(peer);
+    _pendingSubscriptions.erase(peer);
 
     /// - Verify we didn't just lose contact with our leader.  This should
     ///   only be possible if we're SUBSCRIBING or FOLLOWING.  If we did lose our
@@ -1776,7 +1823,7 @@ void SQLiteNode::sendMessageToPeer(SQLitePeer* peer, const SData& message)
     _sendToPeer(peer, message);
 }
 
-void SQLiteNode::_sendToAllPeers(const SData& message, bool subscribedOnly)
+void SQLiteNode::_sendToAllPeers(const SData& message)
 {
     const SData messageWithHeaders = _addPeerHeaders(message);
 
@@ -1786,17 +1833,19 @@ void SQLiteNode::_sendToAllPeers(const SData& message, bool subscribedOnly)
             PINFO("Skipping message " << message.methodLine << " to forked peer.");
             continue;
         }
-        // This check is strictly thread-safe, as SQLitePeer::subscribed is atomic, but there's still a race condition
-        // around checking subscribed and then sending, as subscribed could technically change.
-        if (!subscribedOnly || peer->subscribed) {
-            peer->sendMessage(messageWithHeaders);
-        }
+        peer->sendMessage(messageWithHeaders);
     }
 }
 
 void SQLiteNode::_changeState(SQLiteNodeState newState)
 {
     if (newState != _state) {
+        if (_state == SQLiteNodeState::LEADING) {
+            for (const auto& [peer, pending] : _pendingSubscriptions) {
+                _reconnectPeer(peer);
+            }
+            _pendingSubscriptions.clear();
+        }
         // First, we notify all plugins about the state change
         _server.notifyStateChangeToPlugins(pluginDB.db(), newState);
 
@@ -1873,7 +1922,7 @@ void SQLiteNode::_changeState(SQLiteNodeState newState)
             {
                 // Clear these.
                 _db.popCommittedTransactions();
-                _lastSentTransactionID = _db.getCommitCount();
+                _highestBroadcastID = _db.getCommitCount();
             }
         } else if (newState == SQLiteNodeState::WAITING) {
             if (!_haveBeenWAITING) {
@@ -1921,7 +1970,8 @@ void SQLiteNode::_changeState(SQLiteNodeState newState)
     }
 }
 
-void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* peer, SQLite& db, SData& response, bool sendAll, uint64_t timeoutAfterUS)
+void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* peer, SQLite& db, SData& response, bool sendAll, uint64_t timeoutAfterUS,
+                                   const PendingSubscription* subscription)
 {
     // We need this to check the state of the node, and we also need `name` to make the logging macros work in a static
     // function. However, if you pass a null pointer here, we can't set these, so we'll fail. We also can't log that,
@@ -1932,7 +1982,13 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
     uint64_t peerCommitCount = 0;
     uint64_t peerHashCommitID = 0;
     string peerHash;
-    peer->getCommit(peerCommitCount, peerHash, peerHashCommitID);
+    if (subscription) {
+        peerCommitCount = subscription->from.commitCount;
+        peerHash = subscription->from.hash;
+        peerHashCommitID = subscription->from.hashCommitID;
+    } else {
+        peer->getCommit(peerCommitCount, peerHash, peerHashCommitID);
+    }
     if (peerCommitCount > db.getCommitCount()) {
         STHROW("you have more data than me");
     }
@@ -1962,11 +2018,7 @@ void SQLiteNode::_queueSynchronize(const SQLiteNode* const node, SQLitePeer* pee
     // We agree on what we share, do we need to give it more?
     SQResult result;
 
-    // Because this is used for both SYNCHRONIZE_RESPONSE and SUBSCRIPTION_APPROVED messages, we need to be careful.
-    // The commitCount can change at any time, and on LEADER, we need to make sure we don't send the same transaction
-    // twice, where _lastSentTransactionID only changes in the sync thread. From followers serving SYNCHRONIZE
-    // requests, they can always serve their entire DB, there's no point at which they risk double-sending data.
-    uint64_t targetCommit = (_state == SQLiteNodeState::LEADING || _state == SQLiteNodeState::STANDINGDOWN) ? node->_lastSentTransactionID : db.getCommitCount();
+    const uint64_t targetCommit = subscription ? subscription->through : db.getCommitCount();
     if (peerCommitCount == targetCommit) {
         // Already synchronized; nothing to send
         PINFO("Peer is already synchronized");

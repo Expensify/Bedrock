@@ -31,7 +31,7 @@ To see a full list of Bedrock's configuration options, just run `bedrock -?` on 
 	-queryLog       <filename>  Set the query log filename (default 'queryLog.csv', SIGUSR2/SIGQUIT to enable/disable)
 	-maxJournalSize <#commits>  Number of commits to retainin the historical journal (default 1000000)
 	-hctreeExperimentalMode        Enable HC-Tree journal commits for both leaders and followers
-	-parallelCommits               Enable concurrent leader commits, native live dependencies, and parallel follower replay on experimental HC-Tree nodes (default: off)
+	-parallelCommits               Enable parallel leader commits with completion-order broadcasts and parallel follower replay on experimental HC-Tree nodes (default: off)
 
 	Quick Start Tips:
 	-----------------
@@ -57,7 +57,7 @@ With `-hctreeExperimentalMode`, HC-Tree nodes write leader and follower commits 
 
 Experimental HC-Tree leaders serialize commits unless started with `-parallelCommits`. With that flag, ordinary transactions can commit in parallel. A blocking writer excludes other commits from before it opens its snapshot until it commits or rolls back. Other transactions can still read and stage writes; only writers entering prepare wait for the gate.
 
-The leader always broadcasts completed commits in ID order. By default each live message requires the preceding commit (`ID - 1`). With `-parallelCommits`, an experimental HC-Tree leader instead sends SQLite's actual dependency. An experimental HC-Tree follower stores the dependency it receives. Its own `-parallelCommits` flag allows it to replay independent live and catch-up commits concurrently. Without the flag it waits for the next ID, as WAL2 and non-experimental HC-Tree followers always do.
+An experimental HC-Tree leader always sends SQLite's snapshot dependency. It broadcasts in ID order by default and in completion order with `-parallelCommits`. An experimental HC-Tree follower stores the same dependency either way. Its own `-parallelCommits` flag allows it to replay independent live and catch-up commits concurrently. Without the flag it waits for the next ID, as WAL2 and non-experimental HC-Tree followers always do.
 
 With parallel commits enabled, plugin prepare callbacks can run concurrently. A sequence number assigned by a callback does not establish the order in which the transactions will commit.
 
