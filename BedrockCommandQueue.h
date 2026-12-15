@@ -27,7 +27,8 @@ public:
     BedrockCommandQueue();
     BedrockCommandQueue(
         function<void(unique_ptr<BedrockCommand>& item)> startFunction,
-        function<void(unique_ptr<BedrockCommand>& item)> endFunction
+        function<void(unique_ptr<BedrockCommand>& item)> endFunction,
+        const string& metricName = "bedrock.workerQueue"
     );
     virtual ~BedrockCommandQueue() = default;
 
@@ -95,4 +96,9 @@ private:
     // Functions to call on each item when inserting or removing from the queue.
     function<void(unique_ptr<BedrockCommand>&)> _startFunction;
     function<void(unique_ptr<BedrockCommand>&)> _endFunction;
+
+    void _recordDepth(const string& operation);
+
+    const string _metricName;
+    atomic<size_t> _metricDepth{0};
 };
