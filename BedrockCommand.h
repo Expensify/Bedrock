@@ -38,15 +38,15 @@ public:
     };
 
     // Times in *milliseconds*.
-    static const uint64_t DEFAULT_TIMEOUT = 110'000; // 110 seconds, so clients can have a 2 minutes timeout.
-    static const uint64_t DEFAULT_TIMEOUT_FORGET = 60'000 * 60; // 1 hour for `connection: forget` commands.
-    static const uint64_t DEFAULT_PROCESS_TIMEOUT = 5'000; // 5 seconds.
+    static constexpr uint64_t DEFAULT_TIMEOUT = 110'000; // 110 seconds, so clients can have a 2 minutes timeout.
+    static constexpr uint64_t DEFAULT_TIMEOUT_FORGET = 60'000 * 60; // 1 hour for `connection: forget` commands.
+    static constexpr uint64_t DEFAULT_PROCESS_TIMEOUT = 5'000; // 5 seconds.
 
     // How long a command named in `-synchronousCommands` may hold the blocking commit thread. That thread owns the
     // commit lock for its whole transaction, and SQLiteNode::_changeState waits on the same lock with no timeout, so
     // this also bounds how long a node state change can be stalled. It has to stay well under the 30 second peer
     // receive timeout that would otherwise cost us the leader.
-    static const uint64_t SYNCHRONOUS_COMMAND_TIMEOUT = 27'000; // 27 seconds.
+    static constexpr uint64_t SYNCHRONOUS_COMMAND_TIMEOUT = 27'000; // 27 seconds.
 
     // Constructor to initialize via a request object (by move).
     BedrockCommand(SQLiteCommand&& baseCommand, BedrockPlugin* plugin, bool escalateImmediately_ = false);
@@ -299,10 +299,8 @@ private:
         return _timeout;
     }
 
-    // This updates the timeout for this command to the specified number of milliseconds from the current time.
-    void setTimeout(uint64_t timeoutDurationMS);
-
-    void setTimeout(chrono::milliseconds timeoutDuration);
+    // This updates the timeout for this command to the specified duration from the current time.
+    void setTimeout(chrono::milliseconds timeout);
 
     // Return the number of commands in existence.
     static size_t getCommandCount()

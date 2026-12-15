@@ -68,11 +68,6 @@ void SStandaloneHTTPSManager::prePoll(fd_map& fdm, SStandaloneHTTPSManager::Tran
 
 void SStandaloneHTTPSManager::postPoll(fd_map& fdm, SStandaloneHTTPSManager::Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout)
 {
-    postPoll(fdm, transaction, nextActivity, static_cast<uint64_t>(timeout.count()));
-}
-
-void SStandaloneHTTPSManager::postPoll(fd_map& fdm, SStandaloneHTTPSManager::Transaction& transaction, uint64_t& nextActivity, uint64_t timeoutMS)
-{
     // A request that failed before reaching its target is waiting for a new connection. This is handled here rather
     // than with `scheduledStart` so that every loop that polls transactions retries it, not just the command loop.
     if (!transaction.s && transaction.reconnectAt && !transaction.finished) {
@@ -145,7 +140,7 @@ void SStandaloneHTTPSManager::postPoll(fd_map& fdm, SStandaloneHTTPSManager::Tra
         }
     }
 
-    const uint64_t timeoutAt = min(transaction.s->lastSendTime + timeoutMS * 1000, transaction.timeoutAt);
+    const uint64_t timeoutAt = min(transaction.s->lastSendTime + chrono::duration_cast<chrono::microseconds>(timeout).count(), transaction.timeoutAt);
     if (result == SHTTPResponseParser::Result::NEED_MORE && state <= Socket::CONNECTED && now <= timeoutAt) {
         nextActivity = min(nextActivity, timeoutAt - now);
         return;
