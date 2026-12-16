@@ -1522,36 +1522,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
             try {
                 // Received this synchronization response; are we done?
                 _recvSynchronize(peer, message);
-                uint64_t peerCommitCount = _syncPeer->commitCount;
-                if (_db.getCommitCount() == peerCommitCount) {
-                    // All done
-                    SINFO("Synchronization complete, at commitCount #" << _db.getCommitCount() << " ("
-                          << _db.getCommittedHash() << "), WAITING");
-                    _syncPeer = nullptr;
-                    _changeState(SQLiteNodeState::WAITING);
-                } else if (_db.getCommitCount() > peerCommitCount) {
-                    // How did this happen?  Something is screwed up.
-                    SWARN("We have more data (" << _db.getCommitCount() << ") than our sync peer '" << _syncPeer->name
-                          << "' (" << peerCommitCount << "), reconnecting and SEARCHING.");
-                    _reconnectPeer(_syncPeer);
-                    _syncPeer = nullptr;
-                    _changeState(SQLiteNodeState::SEARCHING);
-                } else {
-                    // Otherwise, more to go
-                    SINFO("Synchronization underway, at commitCount #"
-                          << _db.getCommitCount() << " (" << _db.getCommittedHash() << "), "
-                          << peerCommitCount - _db.getCommitCount() << " to go.");
-                    _updateSyncPeer();
-                    if (_syncPeer) {
-                        _sendToPeer(_syncPeer, SData("SYNCHRONIZE"));
-                    } else {
-                        SWARN("No usable _syncPeer but syncing not finished. Going to SEARCHING.");
-                        _changeState(SQLiteNodeState::SEARCHING);
-                    }
-
-                    // Also, extend our timeout so long as we're still alive
-                    _stateTimeout = STimeNow() + RECV_TIMEOUT + SRandom::rand64() % STIME_US_PER_S * 5;
-                }
+                _finishSynchronization(message.calcU64("CommitCount"));
             } catch (const exception& e) {
                 // Transaction failed
                 SWARN("Synchronization failed '" << e.what() << "', reconnecting and re-SEARCHING.");
@@ -2148,6 +2119,36 @@ void SQLiteNode::_recvSynchronize(SQLitePeer* peer, const SData& message)
     if (_db.getCommitCount() < expectedID - 1) {
         STHROW("synchronization batch did not complete contiguously");
     }
+}
+
+void SQLiteNode::_finishSynchronization(SQLite::CommitID peerCommitCount)
+{
+    const auto count = _db.getCommitCount();
+    if (count == peerCommitCount) {
+        SINFO("Synchronization complete, at commitCount #" << count << " (" << _db.getCommittedHash() << "), WAITING");
+        _syncPeer = nullptr;
+        _changeState(SQLiteNodeState::WAITING);
+        return;
+    }
+    if (count > peerCommitCount) {
+        SWARN("We have more data (" << count << ") than our sync peer '" << _syncPeer->name
+              << "' (" << peerCommitCount << "), reconnecting and SEARCHING.");
+        _reconnectPeer(_syncPeer);
+        _syncPeer = nullptr;
+        _changeState(SQLiteNodeState::SEARCHING);
+        return;
+    }
+
+    SINFO("Synchronization underway, at commitCount #" << count << " (" << _db.getCommittedHash() << "), "
+          << peerCommitCount - count << " to go.");
+    _updateSyncPeer();
+    if (!_syncPeer) {
+        SWARN("No usable _syncPeer but syncing not finished. Going to SEARCHING.");
+        _changeState(SQLiteNodeState::SEARCHING);
+        return;
+    }
+    _sendToPeer(_syncPeer, SData("SYNCHRONIZE"));
+    _stateTimeout = STimeNow() + RECV_TIMEOUT + SRandom::rand64() % STIME_US_PER_S * 5;
 }
 
 void SQLiteNode::_updateSyncPeer()

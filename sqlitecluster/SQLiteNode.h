@@ -258,6 +258,7 @@ private:
     void _reconnectAll();
     void _reconnectPeer(SQLitePeer* peer);
     void _recvSynchronize(SQLitePeer* peer, const SData& message);
+    void _finishSynchronization(SQLite::CommitID peerCommitCount);
 
     // Stores the `CommandPortBlocked` header from a LOGIN or STATE message on the peer.
     void _updatePeerCommandPortBlocked(SQLitePeer* peer, const SData& message);
