@@ -212,7 +212,9 @@ void SQLiteNode::_enqueueReplication(SQLitePeer* peer, SData message)
         return;
     }
     _startReplication();
-    _replicateCV.notify_one();
+    if (!_pendingSynchronization.has_value() || info.commitID <= _pendingSynchronization->through) {
+        _replicateCV.notify_one();
+    }
 }
 
 bool SQLiteNode::_useParallelReplication() const
@@ -227,6 +229,12 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         return _replicateQueue.end();
     }
     const SQLite::CommitID contiguous = _db.getCommitCount();
+    // A subscription can have live commits queued behind its approval. Don't start those writers
+    // until the sync thread has taken the exclusive database lock and entered FOLLOWING.
+    const auto through = _pendingSynchronization.has_value() ? _pendingSynchronization->through : numeric_limits<SQLite::CommitID>::max();
+    if (contiguous >= through) {
+        return _replicateQueue.end();
+    }
     if (!_useParallelReplication()) {
         const auto first = _replicateQueue.begin();
         if (!_inFlightCommitIDs.empty() || first == _replicateQueue.end()) {
@@ -241,7 +249,7 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         if (snapshot > contiguous) {
             break;
         }
-        if (id - contiguous <= MAX_REPLICATION_AHEAD) {
+        if (id <= through && id - contiguous <= MAX_REPLICATION_AHEAD) {
             return _replicateQueue.find(id);
         }
     }
@@ -1547,12 +1555,9 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
             SINFO("Received SUBSCRIPTION_APPROVED, final synchronization.");
             _recvSynchronize(peer, message);
         } else if (SIEquals(message.methodLine, "TRANSACTION")) {
-            if (_state != SQLiteNodeState::FOLLOWING) {
-                // This message is only valid while following, but we do not throw if we receive it in another state, as
-                // it's not neccesarily an error. Specifically, as we switch away from FOLLOWING, there may still be a stream
-                // of transactions being broadcast. We do not attempt to handle these, as we keep careful count of which
-                // replication threads are currently running, and reset the replication state tracking when we're not following.
-                // Attempting to handle replication messages in some other state will break that tracking.
+            // The leader starts streaming as soon as it sends approval, even in the same socket read.
+            const bool applyingApproval = _state == SQLiteNodeState::SUBSCRIBING && _pendingSynchronization.has_value();
+            if (_state != SQLiteNodeState::FOLLOWING && !applyingApproval) {
                 SINFO("Ignoring " << message.methodLine << " in state " << stateName(_state));
                 return;
             }
