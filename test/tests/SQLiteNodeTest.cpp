@@ -1496,6 +1496,24 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
         response["CommitCount"] = to_string(dependent);
         response["Hash"] = expectedHash;
         follower._onMESSAGE(peer, response);
+
+        // The peer can advance while the first INSERT is paused. A live entry can even be
+        // independent of that INSERT, with the immediately preceding live ID still missing.
+        SData progress("PING");
+        progress["CommitCount"] = to_string(dependent + 2);
+        progress["Hash"] = expectedHash;
+        follower._onMESSAGE(peer, progress);
+        EXPECT_EQUAL(peer->commitCount.load(), dependent + 2);
+        SData live("TRANSACTION");
+        live["ID"] = to_string(dependent + 2);
+        live["Snapshot"] = to_string(independent - 2);
+        live["NewHash"] = "";
+        live["CommitCount"] = progress["CommitCount"];
+        live["Hash"] = expectedHash;
+        live["HashCommitID"] = to_string(dependent);
+        if (state == SQLiteNodeState::SUBSCRIBING) {
+            follower._onMESSAGE(peer, live);
+        }
         {
             unique_lock lock(follower._replicateMutex);
             const bool batchPending = follower._replicateCV.wait_for(lock, 5s, [&]() {
@@ -1514,6 +1532,12 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
             }
             EXPECT_EQUAL(replica.getCommitCount(), independent - 2);
             EXPECT_FALSE(replica.getCommit(dependent));
+            if (state == SQLiteNodeState::SUBSCRIBING) {
+                EXPECT_TRUE(follower._replicateQueue.contains(dependent + 2));
+                EXPECT_FALSE(follower._inFlightCommitIDs.contains(dependent + 2));
+                EXPECT_FALSE(replica.getCommit(dependent + 2));
+                EXPECT_TRUE(follower._nextReplication() == follower._replicateQueue.end());
+            }
         }
         follower._stateTimeout = 0;
         EXPECT_FALSE(follower.update());
@@ -1527,5 +1551,25 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
         EXPECT_EQUAL(replica.read("SELECT v FROM migrated;"), "7");
         EXPECT_EQUAL(replica.read("SELECT v FROM slow;"), "11");
         EXPECT_EQUAL(replica.read("SELECT v FROM fast;"), "2");
+        if (state == SQLiteNodeState::SUBSCRIBING) {
+            {
+                unique_lock lock(follower._replicateMutex);
+                if (parallel) {
+                    ASSERT_TRUE(follower._replicateCV.wait_for(lock, 5s, [&]() {
+                        return replica.getCommit(dependent + 2);
+                    }));
+                } else {
+                    EXPECT_FALSE(replica.getCommit(dependent + 2));
+                }
+                EXPECT_EQUAL(replica.getCommitCount(), dependent);
+            }
+            live["ID"] = to_string(dependent + 1);
+            follower._onMESSAGE(peer, live);
+            unique_lock lock(follower._replicateMutex);
+            ASSERT_TRUE(follower._replicateCV.wait_for(lock, 5s, [&]() {
+                return replica.getCommitCount() == dependent + 2;
+            }));
+            EXPECT_EQUAL(replica.getCommittedHash(), expectedHash);
+        }
     }
 } __SQLiteNodeSyncReplayTest;
