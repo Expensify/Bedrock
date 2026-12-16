@@ -1439,6 +1439,10 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                     // "subscribed".
                     peer->subscribed = false;
                     _pendingSubscriptions.erase(peer);
+                    if (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer) {
+                        // The leader ended this subscription while we were still catching up.
+                        _changeState(SQLiteNodeState::SEARCHING);
+                    }
                 } else if (to == SQLiteNodeState::STANDINGUP) {
                     _sendStandupResponse(peer, message);
                 }
@@ -1574,6 +1578,8 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
             }
 
             _enqueueReplication(peer, message);
+        } else if (SIEquals(message.methodLine, "RECONNECT") && (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer))) {
+            _onPeerError(peer);
         } else if (SIEquals(message.methodLine, "FOLLOWER_STATUS")) {
             // This tells the leader how much data a follower has, and nothing else that we act on. The work is already
             // done: every message carries CommitCount and Hash, and the code above recorded them with
@@ -1599,14 +1605,19 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
         SData reconnect("RECONNECT");
         reconnect["Reason"] = e.what();
         _sendToPeer(peer, reconnect);
-        if (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer)) {
-            // Invalidate the session before update() can finish it, even if the socket hasn't closed yet.
-            _reconnectPeer(peer);
-            _changeState(SQLiteNodeState::SEARCHING);
-        } else {
-            peer->shutdownSocket();
-        }
+        _onPeerError(peer);
     }
+}
+
+void SQLiteNode::_onPeerError(SQLitePeer* peer)
+{
+    // Invalidate the session before update() can finish it, even if the socket hasn't closed yet.
+    if (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer)) {
+        _reconnectPeer(peer);
+        _changeState(SQLiteNodeState::SEARCHING);
+        return;
+    }
+    peer->shutdownSocket();
 }
 
 void SQLiteNode::_markPeerForked(SQLitePeer* peer)
@@ -2113,8 +2124,7 @@ bool SQLiteNode::_updateSynchronization()
         if (_replicateAbort) {
             SWARN("Synchronization failed: " << _replicationError);
             lock.unlock();
-            _reconnectPeer(subscribing ? _leadPeer.load() : _syncPeer);
-            _changeState(SQLiteNodeState::SEARCHING);
+            _onPeerError(subscribing ? _leadPeer.load() : _syncPeer);
             return true;
         }
         // A worker publishes contiguous progress before it finishes releasing its write lock.
@@ -2585,7 +2595,7 @@ void SQLiteNode::postPoll(fd_map& fdm, uint64_t& nextActivity)
                 SData reconnect("RECONNECT");
                 reconnect["Reason"] = "socket error";
                 _sendToPeer(peer, reconnect);
-                peer->shutdownSocket();
+                _onPeerError(peer);
             }
             break;
 
