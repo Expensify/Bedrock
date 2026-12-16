@@ -1584,12 +1584,15 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
             for (bool parallel : {false, true}) {
                 SQLite::parallelCommits = parallel;
                 checkReplay(batch, state, parallel, dependent, db.getCommittedHash(), independentSnapshot);
+                if (parallel) {
+                    checkReplay(batch, state, parallel, dependent, db.getCommittedHash(), independentSnapshot, true);
+                }
             }
         }
     }
 
     void checkReplay(const SData& batch, SQLiteNodeState state, bool parallel, uint64_t dependent, const string& expectedHash,
-                     const string& independentSnapshot)
+                     const string& independentSnapshot, bool interrupt = false)
     {
         BedrockTester followerFiles({}, {}, 0, 0, 0, false);
         auto followerPool = make_shared<SQLitePool>(0, followerFiles.getArg("-db"), 1000, 5000, 0, 0, true);
@@ -1670,6 +1673,33 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
         follower._stateTimeout = 0;
         EXPECT_FALSE(follower.update());
         EXPECT_TRUE(follower.getState() == state);
+        if (interrupt) {
+            // Hold the missing write open until teardown actually starts, with a later ID already in the journal.
+            auto drain = async(launch::async, [&]() {
+                unique_lock lock(follower._replicateMutex);
+                const bool stopping = follower._replicateCV.wait_for(lock, 5s, [&]() {
+                    return follower._replicateThreadShouldExitTime.load() != chrono::steady_clock::time_point{};
+                });
+                const auto duringDrain = follower.getState();
+                release.set_value();
+                return stopping && duringDrain == state;
+            });
+            if (state == SQLiteNodeState::SUBSCRIBING) {
+                peer->reset();
+                follower._onDisconnect(peer);
+            } else {
+                follower.beginShutdown();
+                EXPECT_FALSE(follower.update());
+            }
+            EXPECT_TRUE(drain.get());
+            EXPECT_TRUE(follower.getState() == SQLiteNodeState::SEARCHING);
+            EXPECT_FALSE(follower._pendingSynchronization.has_value());
+            EXPECT_TRUE(follower._replicateThreads.empty());
+            EXPECT_TRUE(follower._replicateQueue.empty());
+            EXPECT_EQUAL(replica.getCommitCount(), dependent);
+            EXPECT_FALSE(replica.getCommit(dependent + 2));
+            return;
+        }
         release.set_value();
         ASSERT_TRUE(SQLiteNodeTester::finishBatch(follower));
         EXPECT_TRUE(follower.getState() == (state == SQLiteNodeState::SUBSCRIBING ? SQLiteNodeState::FOLLOWING : SQLiteNodeState::WAITING));
