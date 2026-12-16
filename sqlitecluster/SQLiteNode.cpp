@@ -2135,18 +2135,26 @@ bool SQLiteNode::_updateSynchronization()
             _pendingSynchronization.reset();
         }
     }
-    if (!subscribing) {
-        _finishSynchronization(batch.peerCommitCount);
-        return _state != SQLiteNodeState::SYNCHRONIZING;
-    }
+    try {
+        if (!subscribing) {
+            _finishSynchronization(batch.peerCommitCount);
+            return _state != SQLiteNodeState::SYNCHRONIZING;
+        }
 
-    SINFO("Subscription complete, at commitCount #" << _db.getCommitCount() << " (" << _db.getCommittedHash() << "), FOLLOWING");
-    _changeState(SQLiteNodeState::FOLLOWING);
-    {
-        lock_guard lock(_replicateMutex);
-        _pendingSynchronization.reset();
+        SINFO("Subscription complete, at commitCount #" << _db.getCommitCount() << " (" << _db.getCommittedHash() << "), FOLLOWING");
+        _changeState(SQLiteNodeState::FOLLOWING);
+        {
+            lock_guard lock(_replicateMutex);
+            _pendingSynchronization.reset();
+        }
+        _replicateCV.notify_all();
+    } catch (const exception& e) {
+        SWARN("Failed to finish synchronization: " << e.what() << ", re-SEARCHING.");
+        if (auto* peer = subscribing ? _leadPeer.load() : _syncPeer) {
+            _reconnectPeer(peer);
+        }
+        _changeState(SQLiteNodeState::SEARCHING);
     }
-    _replicateCV.notify_all();
     return true;
 }
 

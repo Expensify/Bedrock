@@ -58,6 +58,7 @@ class TestServer : public SQLiteServer {
 public:
     list<string> commandPortBlockReasons;
     list<string> commandPortUnblockReasons;
+    bool failNextFollow = false;
 
     TestServer() : SQLiteServer()
     {
@@ -74,6 +75,10 @@ public:
 
     virtual void notifyStateChangeToPlugins(SQLite& db, SQLiteNodeState newState)
     {
+        if (newState == SQLiteNodeState::FOLLOWING && failNextFollow) {
+            failNextFollow = false;
+            STHROW("Test plugin failed to enter FOLLOWING");
+        }
     }
 
     virtual void blockCommandPort(const string& reason)
@@ -922,7 +927,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
 
     void testInterruptedSubscription()
     {
-        for (const string reason : {"disconnect", "reconnect", "standdown", "duplicate approval", "invalid transaction", "shutdown"}) {
+        for (const string reason : {"disconnect", "reconnect", "standdown", "duplicate approval", "invalid transaction", "plugin error", "shutdown"}) {
             SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
             auto* leader = node.getPeerByName("peer1");
             auto* other = node.getPeerByName("peer2");
@@ -965,6 +970,9 @@ struct SQLiteNodeTest : tpunit::TestFixture
             } else if (reason == "invalid transaction") {
                 live["Snapshot"] = live["ID"];
                 node._onMESSAGE(leader, live);
+            } else if (reason == "plugin error") {
+                server.failNextFollow = true;
+                EXPECT_TRUE(node.update());
             } else {
                 node.beginShutdown();
                 EXPECT_FALSE(node.update());
