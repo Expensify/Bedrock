@@ -30,6 +30,28 @@ public:
     {
         node._updateCommandPortForWALSize(outstandingFramesToCheckpoint);
     }
+
+    // Drive one response through the same worker notifications that wake the server's poll loop.
+    static bool finishBatch(SQLiteNode& node)
+    {
+        const auto deadline = STimeNow() + 5 * STIME_US_PER_S;
+        while (node._pendingSynchronization.has_value()) {
+            node.update();
+            if (!node._pendingSynchronization.has_value()) {
+                break;
+            }
+            const auto now = STimeNow();
+            if (now >= deadline) {
+                return false;
+            }
+            fd_map fdm;
+            node._commitsToSend.prePoll(fdm);
+            S_poll(fdm, deadline - now);
+            node._commitsToSend.postPoll(fdm);
+            node._commitsToSend.clear();
+        }
+        return true;
+    }
 };
 
 class TestServer : public SQLiteServer {
@@ -386,7 +408,12 @@ struct SQLiteNodeTest : tpunit::TestFixture
             SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
             SQLitePeer* peer = node.getPeerByName("peer1");
             node._changeState(SQLiteNodeState::SYNCHRONIZING);
+            node._syncPeer = peer;
+            peer->loggedIn = true;
             SData response("SYNCHRONIZE_RESPONSE");
+            response["CommitCount"] = to_string(lastID);
+            response["Hash"] = "";
+            response["HashCommitID"] = "0";
             response["NumCommits"] = to_string(batchSize + 1);
             for (uint64_t i = 2; i <= lastID; ++i) {
                 SData commit("COMMIT");
@@ -394,7 +421,9 @@ struct SQLiteNodeTest : tpunit::TestFixture
                 commit["Hash"] = "";
                 response.content += commit.serialize();
             }
-            node._recvSynchronize(peer, response);
+            node._onMESSAGE(peer, response);
+            ASSERT_TRUE(SQLiteNodeTester::finishBatch(node));
+            EXPECT_TRUE(node.getState() == SQLiteNodeState::WAITING);
             EXPECT_EQUAL(db.getCommitCount(), lastID);
             EXPECT_EQUAL(db.getCommitState().hashCommitID, 0ull);
             EXPECT_TRUE(db.getCommittedHash().empty());
@@ -575,6 +604,8 @@ struct SQLiteNodeTest : tpunit::TestFixture
                 response["NumCommits"] = "1";
                 response.content = commit.serialize();
                 node._onMESSAGE(peer, response);
+                ASSERT_TRUE(SQLiteNodeTester::finishBatch(node));
+                EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
             }
             EXPECT_FALSE(db.insideTransaction());
             EXPECT_FALSE(db.isPrepared());
@@ -753,6 +784,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                 response["HashCommitID"] = to_string(expectedState.hashCommitID);
                 response["NumCommits"] = to_string(queries.size());
                 node._onMESSAGE(peer, response);
+                ASSERT_TRUE(SQLiteNodeTester::finishBatch(node));
             }
             EXPECT_TRUE(node.getState() == (live || subscribing ? SQLiteNodeState::FOLLOWING : SQLiteNodeState::WAITING));
             EXPECT_EQUAL(db.getCommitCount(), commitCount + queries.size());
@@ -989,6 +1021,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                     SData incomingResponse = response;
                     incomingResponse.content = incoming.serialize();
                     node._onMESSAGE(peer, incomingResponse);
+                    EXPECT_TRUE(SQLiteNodeTester::finishBatch(node));
                     return;
                 }
                 SData transaction("TRANSACTION");
@@ -1221,6 +1254,7 @@ struct SQLiteNodeBroadcastTest : tpunit::TestFixture
         auto messages = takeMessages(*existingSocket);
         ASSERT_EQUAL(messages.size(), 1ul);
         wal._onMESSAGE(leader, messages.front());
+        ASSERT_TRUE(SQLiteNodeTester::finishBatch(wal));
         ASSERT_TRUE(wal.getState() == SQLiteNodeState::FOLLOWING);
         const auto base = db.getCommitCount();
         ASSERT_EQUAL(replica.getCommitCount(), base);
@@ -1450,9 +1484,18 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
         for (const auto index : handles) {
             followerPool->returnToPool(index);
         }
-        auto replay = async(launch::async, [&]() {
-            follower._recvSynchronize(follower.getPeerByName("peer"), batch);
-        });
+        auto* peer = follower.getPeerByName("peer");
+        peer->loggedIn = true;
+        peer->state = SQLiteNodeState::LEADING;
+        if (state == SQLiteNodeState::SUBSCRIBING) {
+            follower._leadPeer = peer;
+        } else {
+            follower._syncPeer = peer;
+        }
+        SData response = batch;
+        response["CommitCount"] = to_string(dependent);
+        response["Hash"] = expectedHash;
+        follower._onMESSAGE(peer, response);
         {
             unique_lock lock(follower._replicateMutex);
             const bool batchPending = follower._replicateCV.wait_for(lock, 5s, [&]() {
@@ -1472,8 +1515,12 @@ struct SQLiteNodeSyncReplayTest : tpunit::TestFixture
             EXPECT_EQUAL(replica.getCommitCount(), independent - 2);
             EXPECT_FALSE(replica.getCommit(dependent));
         }
+        follower._stateTimeout = 0;
+        EXPECT_FALSE(follower.update());
+        EXPECT_TRUE(follower.getState() == state);
         release.set_value();
-        replay.get();
+        ASSERT_TRUE(SQLiteNodeTester::finishBatch(follower));
+        EXPECT_TRUE(follower.getState() == (state == SQLiteNodeState::SUBSCRIBING ? SQLiteNodeState::FOLLOWING : SQLiteNodeState::WAITING));
         EXPECT_EQUAL(replica.getCommitCount(), dependent);
         EXPECT_EQUAL(replica.getCommittedHash(), expectedHash);
         EXPECT_EQUAL(replica.read("SELECT snapshot FROM hct_journal WHERE cid = " + SQ(independent)), independentSnapshot);
