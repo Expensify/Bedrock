@@ -111,6 +111,8 @@ struct SQLiteNodeTest : tpunit::TestFixture
                                            TEST(SQLiteNodeTest::testBlankCommitFailure),
                                            TEST(SQLiteNodeTest::testGUIDHashFailures),
                                            TEST(SQLiteNodeTest::testReplicationRequiresLeader),
+                                           TEST(SQLiteNodeTest::testSynchronizationRequests),
+                                           TEST(SQLiteNodeTest::testInterruptedSubscription),
                                            TEST(SQLiteNodeTest::testReplicationShutdownDeadline),
                                            TEST(SQLiteNodeTest::testReplicationHandleLifetime),
                                            TEST(SQLiteNodeTest::testSynchronizeCommitFailure),
@@ -863,6 +865,132 @@ struct SQLiteNodeTest : tpunit::TestFixture
         EXPECT_EQUAL(db.getCommitCount(), commitCount);
         EXPECT_EQUAL(db.getCommittedHash(), committedHash);
         EXPECT_EQUAL(db.read("SELECT COUNT(*) FROM sqlite_master WHERE name = 'nonLeaderTransaction';"), "0");
+    }
+
+    void testSynchronizationRequests()
+    {
+        SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
+        auto* peer = node.getPeerByName("peer1");
+        auto* socket = new STCPManager::Socket(-1, STCPManager::Socket::CONNECTED);
+        ASSERT_TRUE(peer->setSocket(socket));
+        peer->loggedIn = true;
+        node._syncPeer = peer;
+        node._changeState(SQLiteNodeState::SYNCHRONIZING);
+        socket->setSendBuffer("");
+        const auto first = node.getCommitCount() + 1;
+        SData commit("COMMIT");
+        commit["CommitIndex"] = to_string(first);
+        commit["Hash"] = "";
+        auto response = node._addPeerHeaders(SData("SYNCHRONIZE_RESPONSE"));
+        response["NumCommits"] = "1";
+        response["CommitCount"] = to_string(first + 1);
+        response.content = commit.serialize();
+        node._onMESSAGE(peer, response);
+        EXPECT_TRUE(socket->sendBufferEmpty());
+        node._stateTimeout = 0;
+        ASSERT_TRUE(SQLiteNodeTester::finishBatch(node));
+        EXPECT_TRUE(node.getState() == SQLiteNodeState::SYNCHRONIZING);
+        EXPECT_TRUE(node._stateTimeout > STimeNow());
+        SData request;
+        const string wire = socket->sendBufferCopy();
+        ASSERT_EQUAL(request.deserialize(wire), static_cast<int>(wire.size()));
+        EXPECT_EQUAL(request.methodLine, "SYNCHRONIZE");
+        EXPECT_EQUAL(request.calcU64("CommitCount"), first);
+
+        // The next response is still subject to the network timeout.
+        node._stateTimeout = 0;
+        EXPECT_TRUE(node.update());
+        EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
+        EXPECT_FALSE(peer->loggedIn);
+        peer->reset();
+        peer->loggedIn = true;
+        node._syncPeer = peer;
+        node._changeState(SQLiteNodeState::SYNCHRONIZING);
+        auto empty = node._addPeerHeaders(SData("SYNCHRONIZE_RESPONSE"));
+        empty["NumCommits"] = "0";
+        node._onMESSAGE(peer, empty);
+        EXPECT_TRUE(node.update());
+        EXPECT_TRUE(node.getState() == SQLiteNodeState::WAITING);
+
+        node._leadPeer = peer;
+        node._changeState(SQLiteNodeState::SUBSCRIBING);
+        node._stateTimeout = 0;
+        EXPECT_TRUE(node.update());
+        EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
+        EXPECT_FALSE(peer->loggedIn);
+    }
+
+    void testInterruptedSubscription()
+    {
+        for (const string reason : {"disconnect", "reconnect", "standdown", "duplicate approval", "invalid transaction", "shutdown"}) {
+            SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
+            auto* leader = node.getPeerByName("peer1");
+            auto* other = node.getPeerByName("peer2");
+            other->loggedIn = true;
+            leader->loggedIn = true;
+            leader->state = SQLiteNodeState::LEADING;
+            node._leadPeer = leader;
+            node._changeState(SQLiteNodeState::SUBSCRIBING);
+            const auto before = node.getCommitCount();
+            auto approval = node._addPeerHeaders(SData("SUBSCRIPTION_APPROVED"));
+            approval["NumCommits"] = "0";
+            auto live = node._addPeerHeaders(SData("TRANSACTION"));
+            live["ID"] = to_string(before + 1);
+            live["NewHash"] = "";
+            node._onMESSAGE(leader, live);
+            node._onMESSAGE(leader, approval);
+            node._onMESSAGE(other, live);
+            EXPECT_TRUE(node._replicateQueue.empty());
+            node._onMESSAGE(leader, live);
+            {
+                lock_guard lock(node._replicateMutex);
+                EXPECT_TRUE(node._replicateQueue.contains(before + 1));
+                EXPECT_TRUE(node._nextReplication() == node._replicateQueue.end());
+            }
+
+            // Interrupt an approval that's ready to complete, before the sync loop advances.
+            if (reason == "disconnect") {
+                leader->reset();
+                node._onDisconnect(leader);
+            } else if (reason == "reconnect") {
+                node._onMESSAGE(leader, node._addPeerHeaders(SData("RECONNECT")));
+            } else if (reason == "standdown") {
+                leader->state = SQLiteNodeState::STANDINGDOWN;
+                auto state = node._addPeerHeaders(SData("STATE"));
+                state["State"] = "SEARCHING";
+                state["Priority"] = "2";
+                node._onMESSAGE(leader, state);
+            } else if (reason == "duplicate approval") {
+                node._onMESSAGE(leader, approval);
+            } else if (reason == "invalid transaction") {
+                live["Snapshot"] = live["ID"];
+                node._onMESSAGE(leader, live);
+            } else {
+                node.beginShutdown();
+                EXPECT_FALSE(node.update());
+            }
+            ASSERT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
+            EXPECT_TRUE(node._replicateQueue.empty());
+            EXPECT_TRUE(node._replicateThreads.empty());
+            EXPECT_EQUAL(node.getCommitCount(), before);
+            if (reason == "shutdown") {
+                EXPECT_TRUE(node.shutdownComplete());
+                continue;
+            }
+
+            // Even with the same peer and commit count, a late wakeup can't approve a new session.
+            leader->loggedIn = true;
+            leader->state = SQLiteNodeState::LEADING;
+            node._leadPeer = leader;
+            node._changeState(SQLiteNodeState::SUBSCRIBING);
+            node.notifyCommit();
+            EXPECT_FALSE(node.update());
+            EXPECT_TRUE(node.getState() == SQLiteNodeState::SUBSCRIBING);
+            node._onMESSAGE(leader, approval);
+            EXPECT_TRUE(node.update());
+            EXPECT_TRUE(node.getState() == SQLiteNodeState::FOLLOWING);
+            EXPECT_EQUAL(node.getCommitCount(), before);
+        }
     }
 
     void testReplicationShutdownDeadline()
