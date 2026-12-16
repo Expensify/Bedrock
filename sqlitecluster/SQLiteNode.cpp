@@ -277,6 +277,7 @@ void SQLiteNode::_stopReplication()
     }
     _replicateThreads.clear();
     lock_guard<mutex> lock(_replicateMutex);
+    _pendingSynchronization.reset();
     if (!_replicateQueue.empty()) {
         SWARN("Discarding " << _replicateQueue.size() << " pending replication entries at shutdown");
         _replicateQueue.clear();
@@ -687,7 +688,7 @@ bool SQLiteNode::update()
     unique_lock<decltype(_stateMutex)> uniqueLock(_stateMutex);
 
     // If we failed to open the port at creation time, try again on each upate.
-    if (_port == nullptr) {
+    if (!_port && !_host.empty()) {
         _port = openPort(_host);
     }
 
@@ -798,10 +799,7 @@ bool SQLiteNode::update()
             return false;
         }
 
-        /// - SYNCHRONIZING: We only stay in this state while waiting for
-        ///     the SYNCHRONIZE_RESPONSE.  When we receive it, we'll enter
-        ///     the WAITING state.  Alternately, give up waitng after a
-        ///     period and go SEARCHING.
+        /// - SYNCHRONIZING: Request one batch at a time. Only waiting for a response has a deadline.
         ///
         case SQLiteNodeState::SYNCHRONIZING: {
             if (_isShuttingDown) {
@@ -814,7 +812,9 @@ bool SQLiteNode::update()
             SASSERTWARN(_syncPeer);
             SASSERTWARN(!_leadPeer);
             SASSERTWARN(!_db.isPrepared());
-            // Nothing to do but wait
+            if (_pendingSynchronization.has_value()) {
+                return _updateSynchronization();
+            }
             if (STimeNow() > _stateTimeout) {
                 // Give up on synchronization; reconnect that peer and go searching
                 SHMMM("Timed out while waiting for SYNCHRONIZE_RESPONSE, searching.");
@@ -1113,9 +1113,7 @@ bool SQLiteNode::update()
             break;
         }
 
-        /// - SUBSCRIBING: We're waiting for a SUBSCRIPTION_APPROVED from the
-        ///     leader.  When we receive it, we'll go FOLLOWING. Otherwise, if we
-        ///     timeout, go SEARCHING.
+        /// - SUBSCRIBING: Wait for approval, then apply the leader's final batch before following.
         ///
         case SQLiteNodeState::SUBSCRIBING:
             if (_isShuttingDown) {
@@ -1125,7 +1123,9 @@ bool SQLiteNode::update()
             SASSERTWARN(!_syncPeer);
             SASSERTWARN(_leadPeer);
             SASSERTWARN(!_db.isPrepared());
-            // Nothing to do but wait
+            if (_pendingSynchronization.has_value()) {
+                return _updateSynchronization();
+            }
             if (STimeNow() > _stateTimeout) {
                 // Give up
                 SHMMM("Timed out waiting for SUBSCRIPTION_APPROVED, reconnecting to leader and re-SEARCHING.");
@@ -1494,8 +1494,6 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 }).detach();
             }
         } else if (SIEquals(message.methodLine, "SYNCHRONIZE_RESPONSE")) {
-            // SYNCHRONIZE_RESPONSE: Sent in response to a SYNCHRONIZE request. Contains a payload of zero or more COMMIT
-            // messages, all of which are immediately committed to the local database.
             if (_state != SQLiteNodeState::SYNCHRONIZING) {
                 STHROW("not synchronizing");
             }
@@ -1519,19 +1517,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 STHROW("sync peer mismatch");
             }
             PINFO("Beginning synchronization");
-            try {
-                // Received this synchronization response; are we done?
-                _recvSynchronize(peer, message);
-                _finishSynchronization(message.calcU64("CommitCount"));
-            } catch (const exception& e) {
-                // Transaction failed
-                SWARN("Synchronization failed '" << e.what() << "', reconnecting and re-SEARCHING.");
-                _db.rollback();
-                _reconnectPeer(_syncPeer);
-                _syncPeer = nullptr;
-                _changeState(SQLiteNodeState::SEARCHING);
-                STHROW(e.what());
-            }
+            _recvSynchronize(peer, message);
         } else if (SIEquals(message.methodLine, "SUBSCRIBE")) {
             // Register a fixed boundary on the same thread that broadcasts live commits. IDs through the
             // boundary come only from history; later broadcasts are buffered until approval is queued.
@@ -1552,8 +1538,6 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 _pendingSubscriptions.emplace(peer, move(subscription));
             }
         } else if (SIEquals(message.methodLine, "SUBSCRIPTION_APPROVED")) {
-            // SUBSCRIPTION_APPROVED: Sent by a follower's new leader to complete the subscription process. Includes zero or
-            // more COMMITS that should be immediately applied to the database.
             if (_state != SQLiteNodeState::SUBSCRIBING) {
                 STHROW("not subscribing");
             }
@@ -1561,20 +1545,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 STHROW("not subscribing to you");
             }
             SINFO("Received SUBSCRIPTION_APPROVED, final synchronization.");
-            try {
-                // Done synchronizing
-                _recvSynchronize(peer, message);
-                SINFO("Subscription complete, at commitCount #" << _db.getCommitCount() << " (" << _db.getCommittedHash()
-                      << "), FOLLOWING");
-                _changeState(SQLiteNodeState::FOLLOWING);
-            } catch (const exception& e) {
-                // Transaction failed
-                SWARN("Subscription failed '" << e.what() << "', reconnecting to leader and re-SEARCHING.");
-                _db.rollback();
-                _reconnectPeer(_leadPeer);
-                _changeState(SQLiteNodeState::SEARCHING);
-                STHROW(e.what());
-            }
+            _recvSynchronize(peer, message);
         } else if (SIEquals(message.methodLine, "TRANSACTION")) {
             if (_state != SQLiteNodeState::FOLLOWING) {
                 // This message is only valid while following, but we do not throw if we receive it in another state, as
@@ -1610,7 +1581,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                 PINFO("unrecognized message: " + message.methodLine);
             }
         }
-    } catch (const SException& e) {
+    } catch (const exception& e) {
         SWARN("Error processing message, reconnecting", {
             {"peer", peer ? peer->name : "unknown"},
             {"message", !message.empty() ? message.methodLine : ""},
@@ -1619,7 +1590,13 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
         SData reconnect("RECONNECT");
         reconnect["Reason"] = e.what();
         _sendToPeer(peer, reconnect);
-        peer->shutdownSocket();
+        if (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer)) {
+            // Invalidate the session before update() can finish it, even if the socket hasn't closed yet.
+            _reconnectPeer(peer);
+            _changeState(SQLiteNodeState::SEARCHING);
+        } else {
+            peer->shutdownSocket();
+        }
     }
 }
 
@@ -1825,6 +1802,7 @@ void SQLiteNode::_changeState(SQLiteNodeState newState)
             (_state == SQLiteNodeState::SUBSCRIBING && newState != SQLiteNodeState::FOLLOWING);
         if (stopReplication) {
             _stopReplication();
+            _syncPeer = nullptr;
         }
         if (_state == SQLiteNodeState::FOLLOWING) {
             // We have no leader anymore.
@@ -2047,6 +2025,9 @@ string SQLiteNode::_getTransactionGUID(const string& hash)
 
 void SQLiteNode::_recvSynchronize(SQLitePeer* peer, const SData& message)
 {
+    if (_pendingSynchronization.has_value()) {
+        STHROW("already applying a synchronization batch");
+    }
     if (message.isSet("ShuttingDown")) {
         STHROW("Sync peer is shutting down");
     }
@@ -2104,21 +2085,50 @@ void SQLiteNode::_recvSynchronize(SQLitePeer* peer, const SData& message)
     if (commitsRemaining || remaining) {
         STHROW("commits remaining at end");
     }
+    {
+        // Other messages can advance the peer's advertised count while we replay this response.
+        lock_guard lock(_replicateMutex);
+        _pendingSynchronization = PendingSynchronization{expectedID - 1, message.calcU64("CommitCount")};
+    }
     for (auto& transaction : transactions) {
         _enqueueReplication(peer, move(transaction));
     }
+}
 
-    // Wait for the whole batch, even when replay is slow.
-    unique_lock<mutex> lock(_replicateMutex);
-    _replicateCV.wait(lock, [&]() {
-        return !_replicationError.empty() || (_replicateQueue.empty() && _inFlightCommitIDs.empty());
-    });
-    if (!_replicationError.empty()) {
-        STHROW(_replicationError);
+bool SQLiteNode::_updateSynchronization()
+{
+    const auto batch = _pendingSynchronization.value();
+    const bool subscribing = _state == SQLiteNodeState::SUBSCRIBING;
+    {
+        unique_lock lock(_replicateMutex);
+        if (_replicateAbort) {
+            SWARN("Synchronization failed: " << _replicationError);
+            lock.unlock();
+            _reconnectPeer(subscribing ? _leadPeer.load() : _syncPeer);
+            _changeState(SQLiteNodeState::SEARCHING);
+            return true;
+        }
+        // A worker publishes contiguous progress before it finishes releasing its write lock.
+        if (_db.getCommitCount() < batch.through || !_inFlightCommitIDs.empty()) {
+            return false;
+        }
+        if (!subscribing) {
+            _pendingSynchronization.reset();
+        }
     }
-    if (_db.getCommitCount() < expectedID - 1) {
-        STHROW("synchronization batch did not complete contiguously");
+    if (!subscribing) {
+        _finishSynchronization(batch.peerCommitCount);
+        return _state != SQLiteNodeState::SYNCHRONIZING;
     }
+
+    SINFO("Subscription complete, at commitCount #" << _db.getCommitCount() << " (" << _db.getCommittedHash() << "), FOLLOWING");
+    _changeState(SQLiteNodeState::FOLLOWING);
+    {
+        lock_guard lock(_replicateMutex);
+        _pendingSynchronization.reset();
+    }
+    _replicateCV.notify_all();
+    return true;
 }
 
 void SQLiteNode::_finishSynchronization(SQLite::CommitID peerCommitCount)

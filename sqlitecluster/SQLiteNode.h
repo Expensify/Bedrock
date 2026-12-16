@@ -8,6 +8,7 @@
 #include <chrono>
 #include <mutex>
 #include <condition_variable>
+#include <optional>
 #include <thread>
 
 // This file is long and complex. For each nested sub-structure (I.e., classes inside classes) we have attempted to
@@ -206,6 +207,12 @@ private:
     };
     void _finishSubscription(SQLitePeer* peer, const PendingSubscription& subscription);
 
+    struct PendingSynchronization
+    {
+        SQLite::CommitID through;
+        SQLite::CommitID peerCommitCount;
+    };
+
     // Queue a SYNCHRONIZE message based on the current state of the node, thread-safe, but you need to pass the
     // *correct* DB for the thread that's making the call (i.e., you can't use the node's internal DB from a worker
     // thread with a different DB object) - which is why this is static.
@@ -258,6 +265,7 @@ private:
     void _reconnectAll();
     void _reconnectPeer(SQLitePeer* peer);
     void _recvSynchronize(SQLitePeer* peer, const SData& message);
+    bool _updateSynchronization();
     void _finishSynchronization(SQLite::CommitID peerCommitCount);
 
     // Stores the `CommandPortBlocked` header from a LOGIN or STATE message on the peer.
@@ -404,6 +412,9 @@ private:
     vector<thread> _replicateThreads;
     mutex _replicateMutex;
     condition_variable _replicateCV;
+
+    // Only the sync thread changes the batch. Hold _replicateMutex when publishing it to the workers.
+    optional<PendingSynchronization> _pendingSynchronization;
 
     // Keep IDs reserved through application and out-of-order completion until contiguous progress covers them.
     ReplicationQueue _replicateQueue;
