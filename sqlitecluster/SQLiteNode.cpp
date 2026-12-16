@@ -375,7 +375,11 @@ void SQLiteNode::_replicate(size_t threadID)
                 _replicateQueue.erase(_replicateQueue.begin(), _replicateQueue.upper_bound(_db.getCommitCount()));
             }
             _replicateCV.notify_all();
-            notifyCommit();
+            // A single wakeup covers all completed commits. Don't fill the notification pipe while
+            // the sync thread is joining workers and can't read it. Concurrent extra wakeups are fine.
+            if (_commitsToSend.empty()) {
+                notifyCommit();
+            }
         }
     } catch (const exception& e) {
         _failReplication(nullptr, SData{}, e.what());
@@ -2393,11 +2397,6 @@ int SQLiteNode::_handleCommitTransaction(SQLite& db, SQLitePeer* peer, const uin
     if (result == SQLITE_BUSY_SNAPSHOT) {
         // conflict, bail out early.
         return result;
-    }
-
-    // If the commit completed, interrupt the sync thread `poll` loop in case any other threads were waiting on this commit to complete.
-    if (result == SQLITE_OK) {
-        notifyCommit();
     }
 
     // Clear the list of committed transactions. We're following, so we don't need to send these.
