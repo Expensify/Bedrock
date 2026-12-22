@@ -9,7 +9,7 @@ GIT_REVISION := -DGIT_REVISION=$(shell git rev-parse HEAD | grep -o '^.\{10\}')
 PROJECT := $(shell git rev-parse --show-toplevel)
 
 # Set our include paths. We need this for the pre-processor to use to generate dependencies.
-INCLUDE = -I$(PROJECT) -I$(PROJECT)/mbedtls/include -isystem $(PROJECT)/externalLib/rapidjson/include
+INCLUDE = -I$(PROJECT) -isystem $(PROJECT)/externalLib/rapidjson/include
 
 # Set our standard C++ compiler flags
 CXXFLAGS = -g -std=c++20 -fPIC -DSQLITE_ENABLE_NORMALIZE $(BEDROCK_OPTIM_COMPILE_FLAG) -Wall -Werror -Wformat-security -Wno-unqualified-std-cast-call -Wno-error=deprecated-declarations $(INCLUDE)
@@ -21,8 +21,8 @@ AMALGAMATION_FLAGS = -Wno-unused-but-set-variable -DSQLITE_ENABLE_FTS5 -DSQLITE_
 INTERMEDIATEDIR = .build
 
 # We use the same library paths and required libraries for all binaries.
-LIBPATHS =-L$(PROJECT) -Lmbedtls/library
-LIBRARIES =-Wl,--exclude-libs,libjson.a -Wl,--start-group -lbedrock -lstuff -ljson -Wl,--end-group -ldl -lpcre2-8 -lpthread -lmbedtls -lmbedx509 -lmbedcrypto -lssl -lcrypto -lz -lzstd -lm
+LIBPATHS =-L$(PROJECT)
+LIBRARIES =-Wl,--exclude-libs,libjson.a -Wl,--start-group -lbedrock -lstuff -ljson -Wl,--end-group -ldl -lpcre2-8 -lpthread -lssl -lcrypto -lz -lzstd -lm
 
 # These targets aren't actual files.
 .PHONY: all test clustertest clean testplugin checkjsonsymbols compile_commands _compile_commands
@@ -46,18 +46,6 @@ clean:
 	# The following two lines are unused but will remove old files that are no longer needed.
 	rm -rf libstuff/libstuff.d
 	rm -rf libstuff/libstuff.h.gch
-	# If we've never run `make`, `mbedtls/Makefile` does not exist. Add a `test
-	# -f` check and `|| true` so it doesn't cause `make clean` to exit nonzero
-	(test -f mbedtls/Makefile && cd mbedtls && $(MAKE) clean) || true
-
-# Rule to build mbedtls.
-mbedtls/library/libmbedcrypto.a mbedtls/library/libmbedtls.a mbedtls/library/libmbedx509.a:
-	# Fully reinitialize mbedtls submodule including nested submodules.
-	git submodule sync
-	git submodule update --init --recursive
-
-	# Build mbedtls (skip tests).
-	cd mbedtls && $(MAKE) lib
 
 # We select all of the cpp files (and manually add sqlite3.c and qrf.c) that will be in libstuff.
 # We then transform those file names into a list of object file name and dependency file names.
@@ -109,9 +97,8 @@ libjson.a: $(JSONOBJ)
 libbedrock.a: $(LIBBEDROCKOBJ)
 	ar crv $@ $(LIBBEDROCKOBJ)
 
-# The prerequisites for all binaries are the same. We only include one of the mbedtls libs to avoid building three
-# times in parallel if it's out of date.
-BINPREREQS = libbedrock.a libstuff.a libjson.a mbedtls/library/libmbedcrypto.a
+# The prerequisites for all binaries are the same.
+BINPREREQS = libbedrock.a libstuff.a libjson.a
 
 # All of our binaries build in the same way.
 bedrock: $(BEDROCKOBJ) $(JSONMETRICSOBJ) $(BINPREREQS) | bedrock-test-port-server
@@ -155,8 +142,6 @@ compile_commands:
 ifeq ($(COMPILATION_DATABASE),1)
 _compile_commands: $(COMPILE_COMMANDS_OBJECTS)
 $(INTERMEDIATEDIR):
-else
-CPP_BUILD_PREREQUISITES = mbedtls/library/libmbedcrypto.a
 endif
 
 # The rule to build TestPlugin
@@ -175,9 +160,7 @@ $(INTERMEDIATEDIR)/plugins/MySQL.d $(INTERMEDIATEDIR)/plugins/MySQL.o: plugins/M
 	$(CXX) $(CXXFLAGS) -MMD -MF $(INTERMEDIATEDIR)/plugins/MySQL.d -MT $(INTERMEDIATEDIR)/plugins/MySQL.o $(GIT_REVISION) -o $(INTERMEDIATEDIR)/plugins/MySQL.o -c plugins/MySQL.cpp
 
 # This builds both the dependencies and the object file from the cpp.
-# We include one of the mbedtls files as a dependency because building it will cause our header files to get created,
-# which many of our cpp files will reference.
-$(INTERMEDIATEDIR)/%.d $(INTERMEDIATEDIR)/%.o: %.cpp | $(CPP_BUILD_PREREQUISITES)
+$(INTERMEDIATEDIR)/%.d $(INTERMEDIATEDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -MMD -MF $(INTERMEDIATEDIR)/$*.d -MT $(INTERMEDIATEDIR)/$*.o -o $(INTERMEDIATEDIR)/$*.o -c $<
 

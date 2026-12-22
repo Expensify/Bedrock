@@ -18,7 +18,7 @@
 ** separate file. This file contains only code for the core SQLite library.
 **
 ** The content in this amalgamation comes from Fossil check-in
-** cba71c08bcfddc65afd22075d73785be3077 with changes in files:
+** eba9cd20065a9be6ccf320bb5be166746949 with changes in files:
 **
 **    
 */
@@ -476,10 +476,10 @@ extern "C" {
 */
 #define SQLITE_VERSION        "3.54.0"
 #define SQLITE_VERSION_NUMBER 3054000
-#define SQLITE_SOURCE_ID      "2026-10-28 14:52:42 cba71c08bcfddc65afd22075d73785be3077fef36ebad607dfa8dcbe8b061327"
+#define SQLITE_SOURCE_ID      "2026-12-10 17:30:15 eba9cd20065a9be6ccf320bb5be1667469491ec9be627a8e5ee63be206a34e0c"
 #define SQLITE_SCM_BRANCH     "hctree-bedrock-lcd-ex"
 #define SQLITE_SCM_TAGS       ""
-#define SQLITE_SCM_DATETIME   "2026-10-28T14:52:42.704Z"
+#define SQLITE_SCM_DATETIME   "2026-12-10T17:30:15.008Z"
 
 /*
 ** CAPI3REF: Run-Time Library Version Numbers
@@ -90889,7 +90889,6 @@ struct HctConfig {
   int nPageSet;                   /* Used by hct_pman.c */
   int nPageScan;                  /* Used by hct_pman.c */
   int szLogChunk;                 /* Used by hctree.c */
-  int nTryBeforeUnevict;
   int bQuiescentIntegrityCheck;   /* PRAGMA hct_quiescent_integrity_check */
   int pgsz;
   int bHctExtraLogging;           /* PRAGMA hct_extra_logging = ? */
@@ -90909,10 +90908,15 @@ struct HctConfig {
 
 #define HCT_DEFAULT_NDBFILE              1
 #define HCT_DEFAULT_NPAGESET           256
-#define HCT_DEFAULT_NTRYBEFOREUNEVICT  100
 #define HCT_DEFAULT_NPAGESCAN         1024
 #define HCT_DEFAULT_SZLOGCHUNK       16384
 #define HCT_DEFAULT_PAGESIZE          4096
+
+/*
+** A writer flushing a table to disk calls sched_yield() after every
+** HCT_NRETRY_BEFORE_YIELD retries. See btreeFlushOneToDisk().
+*/
+#define HCT_NRETRY_BEFORE_YIELD        100
 
 
 
@@ -91172,9 +91176,17 @@ SQLITE_PRIVATE int sqlite3HctFilePageCommit(HctFilePage *pPg);
 ** flag for it. This operation fails if the LOGICAL_EVICTED flag has
 ** already been set, or if the page has been written since it was read.
 */
-SQLITE_PRIVATE int sqlite3HctFilePageEvict(HctFilePage *pPg, int bIrrevocable);
+SQLITE_PRIVATE int sqlite3HctFilePageEvict(HctFilePage *pPg);
 
 SQLITE_PRIVATE void sqlite3HctFilePageUnevict(HctFilePage *pPg);
+
+/*
+** Load a page reached by following the peer pointer of a page loaded via
+** its logical page number. As sqlite3HctFilePageGet(), except that this
+** function also clears the LOGICAL_EVICTED and LOGICAL_RECOVERED flags
+** on the page if they are both set.
+*/
+SQLITE_PRIVATE int sqlite3HctFilePageGetPeer(HctFile *pFile, u32 iPg, HctFilePage *pPg);
 
 SQLITE_PRIVATE int sqlite3HctFilePageIsEvicted(HctFile *pFile, u32 iPgno);
 SQLITE_PRIVATE int sqlite3HctFilePageIsFree(HctFile *pFile, u32 iPgno, int bLogical);
@@ -91887,6 +91899,7 @@ SQLITE_PRIVATE i64 sqlite3HctMainStats(sqlite3 *db, int iStat, const char **pzSt
 /************** Continuing where we left off in hctree.c *********************/
 
 /* #include <unistd.h> */
+#include <sched.h>
 /* #include <sys/types.h> */
 /* #include <sys/stat.h> */
 /* #include <fcntl.h> */
@@ -91907,6 +91920,7 @@ struct HctMainStats {
   i64 nRetry;
   i64 nRetryKey;
   i64 nKeyOp;
+  i64 nYield;                     /* Number of calls to hctYield() */
 };
 
 struct HctJrnlLog {
@@ -92725,7 +92739,6 @@ SQLITE_PRIVATE int sqlite3HctBtreeOpen(
     pNew->openFlags = flags;
     pNew->config.nDbFile = HCT_DEFAULT_NDBFILE;
     pNew->config.nPageSet = HCT_DEFAULT_NPAGESET;
-    pNew->config.nTryBeforeUnevict = HCT_DEFAULT_NTRYBEFOREUNEVICT;
     pNew->config.nPageScan = HCT_DEFAULT_NPAGESCAN;
     pNew->config.szLogChunk = HCT_DEFAULT_SZLOGCHUNK;
     pNew->config.pgsz = HCT_DEFAULT_PAGESIZE;
@@ -93761,10 +93774,24 @@ struct FlushOneCtx {
   int bRollback;
 };
 
+/*
+** Called by a writer that has had to retry HCT_NRETRY_BEFORE_YIELD times
+** while flushing a table to disk.
+**
+** Many retries usually mean the writer keeps finding a page EVICTED by
+** another writer that has not yet finished its balance operation. If that
+** writer has been descheduled, retrying in a tight loop only keeps the
+** CPU busy. So give other threads a chance to run.
+*/
+static void hctYield(void){
+  sched_yield();
+}
+
 static int btreeFlushOneToDisk(void *pCtx, u32 iRoot, KeyInfo *pKeyInfo){
   FlushOneCtx *pFC = (FlushOneCtx*)pCtx;
   HBtree *p = pFC->p;
   int iRollbackDir = pFC->bRollback ? -1 : 1;
+  int nYieldRetry = 0;            /* Retries since last call to hctYield() */
 
   HctDatabase *pDb = p->pHctDb;
   HctTreeCsr *pCsr = 0;
@@ -93830,6 +93857,19 @@ static int btreeFlushOneToDisk(void *pCtx, u32 iRoot, KeyInfo *pKeyInfo){
         assert( sqlite3HctTreeCsrEof(pCsr)==0 );
         sqlite3HctTreeCsrPrev(pCsr);
         assert( sqlite3HctTreeCsrEof(pCsr)==0 );
+      }
+
+      /* If nRetry is non-zero at this point, then either writing a key or
+      ** flushing the pages written so far to disk failed, and one or more
+      ** keys are about to be retried. Every HCT_NRETRY_BEFORE_YIELD such
+      ** retries, yield the CPU.  */
+      if( nRetry ){
+        nYieldRetry++;
+        if( nYieldRetry>=HCT_NRETRY_BEFORE_YIELD ){
+          hctYield();
+          p->stats.nYield++;
+          nYieldRetry = 0;
+        }
       }
     }
 
@@ -95621,14 +95661,13 @@ SQLITE_PRIVATE int sqlite3HctBtreePragma(Btree *pBt, char **aFnctl){
   }
 
   else if( 0==sqlite3_stricmp("hct_try_before_unevict", zLeft) ){
-    int iVal = 0;
-    if( zRight ){
-      iVal = sqlite3Atoi(zRight);
-    }
-    if( iVal>0 ){
-      p->config.nTryBeforeUnevict = iVal;
-    }
-    zRet = hctDbMPrintf(&rc, "%d", p->config.nTryBeforeUnevict);
+    /* This pragma no longer does anything. It used to configure the number
+    ** of times a writer would retry after finding a page EVICTED before
+    ** forcibly evicting the page itself. Pages left EVICTED by a crashed
+    ** writer are now handled using the LOGICAL_RECOVERED flag instead. The
+    ** pragma is still accepted for compatibility with existing callers.
+    ** It always returns 0.  */
+    zRet = hctDbMPrintf(&rc, "%d", 0);
   }
   else if( 0==sqlite3_stricmp("hct_npageset", zLeft) ){
     int iVal = 0;
@@ -96060,6 +96099,10 @@ SQLITE_PRIVATE i64 sqlite3HctMainStats(sqlite3 *db, int iStat, const char **pzSt
       case 2:
         *pzStat = "nkeyop";
         iRet = pHct->stats.nKeyOp;
+        break;
+      case 3:
+        *pzStat = "nyield";
+        iRet = pHct->stats.nYield;
         break;
     }
   }
@@ -275867,7 +275910,7 @@ static void fts5SourceIdFunc(
 ){
   assert( nArg==0 );
   UNUSED_PARAM2(nArg, apUnused);
-  sqlite3_result_text(pCtx, "fts5: 2026-10-28 14:52:42 cba71c08bcfddc65afd22075d73785be3077fef36ebad607dfa8dcbe8b061327", -1, SQLITE_TRANSIENT);
+  sqlite3_result_text(pCtx, "fts5: 2026-12-10 17:30:15 eba9cd20065a9be6ccf320bb5be1667469491ec9be627a8e5ee63be206a34e0c", -1, SQLITE_TRANSIENT);
 }
 
 /*
@@ -284071,8 +284114,25 @@ SQLITE_PRIVATE int sqlite3HctTreeForeach(
 
 #define HCT_PAGEMAP_TRANSID_EOF      16
 
+/*
+** Page-map flags.
+**
+** HCT_PMF_LOGICAL_RECOVERED:
+**   This flag is only meaningful if HCT_PMF_LOGICAL_EVICTED is also set.
+**   It is set by recovery on all pages that have the EVICTED flag set,
+**   as no live writer can own such pages after a crash. A client that
+**   reaches such a page by following the peer pointer of a page that it
+**   loaded via the current mapping of its logical page number may clear
+**   both flags, as this proves that the page is still linked into its list.
+**
+**   This bit was formerly used for the LOGICAL_IRREVICTED flag, which was
+**   only ever set on pages that also had LOGICAL_EVICTED set, and that
+**   were assumed to have no live owner. So, if a database last used by
+**   a version that used LOGICAL_IRREVICTED is opened, treating the bit as
+**   LOGICAL_RECOVERED is correct.
+*/
 #define HCT_PMF_LOGICAL_EVICTED    (((u64)0x00000001)<<56)
-#define HCT_PMF_LOGICAL_IRREVICTED (((u64)0x00000002)<<56)
+#define HCT_PMF_LOGICAL_RECOVERED  (((u64)0x00000002)<<56)
 #define HCT_PMF_PHYSICAL_IN_USE    (((u64)0x00000004)<<56)
 #define HCT_PMF_LOGICAL_IN_USE     (((u64)0x00000008)<<56)
 #define HCT_PMF_LOGICAL_IS_ROOT    (((u64)0x00000010)<<56)
@@ -284538,26 +284598,22 @@ static int hctFilePagemapSetLogical(
 }
 
 /*
-** Set the EVICTED or IRREVICTED flag on page iLogical.
+** Set the EVICTED flag on page iLogical.
 */
 static int hctFileSetEvicted(
   HctFile *pFile,
   u32 iLogical,
-  u32 iOldPg,
-  int bIrrevocable
+  u32 iOldPg
 ){
   u64 *pPtr = hctPagemapPtr(pFile->pMapping, iLogical);
   while( 1 ){
     u64 iOld = HctAtomicLoad(pPtr);
-    u64 iNew = iOld | (
-        bIrrevocable ? HCT_PMF_LOGICAL_IRREVICTED : HCT_PMF_LOGICAL_EVICTED
-    );
+    u64 iNew = iOld | HCT_PMF_LOGICAL_EVICTED;
 
     /* Fail if either the current physical page mapped to logical page iLogical
     ** is not iOldPg, or if the LOGICAL_EVICTED flag has already been set. */
     if( (iOld & HCT_PAGEMAP_VMASK)!=iOldPg
-     || ((iOld & HCT_PMF_LOGICAL_EVICTED) && !bIrrevocable)
-     || ((iOld & HCT_PMF_LOGICAL_EVICTED)==0 && bIrrevocable)
+     || (iOld & HCT_PMF_LOGICAL_EVICTED)
      || ((iOld & HCT_PMF_LOGICAL_IN_USE)==0)
     ){
       return 0;
@@ -284575,8 +284631,9 @@ static int hctFileSetEvicted(
 
 /*
 ** Clear the LOGICAL_EVICTED flag from page-map entry iLogical. This will
-** fail if the LOGICAL_IRREVICTED flag is already set. Return 1 if the
-** flag is successfully cleared, or 0 otherwise.
+** fail if the LOGICAL_RECOVERED flag is set - such pages have no live
+** owner and so should never be unevicted by this routine. Return 1 if
+** the flag is successfully cleared, or 0 otherwise.
 */
 static int hctFileClearEvicted(HctFile *pFile, u32 iLogical){
   u64 *pPtr = hctPagemapPtr(pFile->pMapping, iLogical);
@@ -284584,7 +284641,7 @@ static int hctFileClearEvicted(HctFile *pFile, u32 iLogical){
     u64 iOld = HctAtomicLoad(pPtr);
     u64 iNew = iOld & ~HCT_PMF_LOGICAL_EVICTED;
 
-    if( (iOld & HCT_PMF_LOGICAL_IRREVICTED) ) return 0;
+    if( (iOld & HCT_PMF_LOGICAL_RECOVERED) ) return 0;
     if( inject_cas_failure() ) return 0;
 
     pFile->stats.nCasAttempt++;
@@ -285882,16 +285939,14 @@ SQLITE_PRIVATE int sqlite3HctFilePageCommit(HctFilePage *pPg){
   return hctFilePageFlush(pPg);
 }
 
-SQLITE_PRIVATE int sqlite3HctFilePageEvict(HctFilePage *pPg, int bIrrevocable){
+SQLITE_PRIVATE int sqlite3HctFilePageEvict(HctFilePage *pPg){
   int ret;
 
   DEBUG_PAGE_MUTEX_ENTER(pPg);
-  DEBUG_PRINTF("f=%d: Evicting page %d (irrecocable=%d) orig=",
-      pPg->pFile->iFileId, pPg->iPg, bIrrevocable
-  );
+  DEBUG_PRINTF("f=%d: Evicting page %d orig=", pPg->pFile->iFileId, pPg->iPg);
   DEBUG_SLOT_VALUE(pPg->pFile, pPg->iPg);
 
-  ret = hctFileSetEvicted(pPg->pFile, pPg->iPg, pPg->iOldPg, bIrrevocable);
+  ret = hctFileSetEvicted(pPg->pFile, pPg->iPg, pPg->iOldPg);
   ret = (ret ? SQLITE_OK : SQLITE_LOCKED_ERR(pPg->iPg, "evict"));
 
   DEBUG_PRINTF(" rc=%d final=", ret);
@@ -285912,6 +285967,37 @@ SQLITE_PRIVATE void sqlite3HctFilePageUnevict(HctFilePage *pPg){
   DEBUG_SLOT_VALUE(pPg->pFile, pPg->iPg);
   DEBUG_PRINTF("\n");
   DEBUG_PAGE_MUTEX_LEAVE(pPg);
+}
+
+/*
+** Load logical page iPg into object pPg, exactly as sqlite3HctFilePageGet()
+** does. The caller has reached page iPg by following the peer pointer of
+** a page that it loaded via the current mapping of its logical page number
+** (i.e. not a historical version of a page, as used by range cursors).
+**
+** Before loading the page, if both the LOGICAL_EVICTED and
+** LOGICAL_RECOVERED flags are set for page iPg, attempt to clear them
+** both. These flags are set together by recovery on pages that were
+** evicted by a writer that did not finish its operation. Since page iPg
+** is reachable from its left-hand peer, it is still linked into its list,
+** and so may be used normally.
+**
+** The flags are cleared using a CAS operation that fails if either has
+** already been cleared or if the page-map entry has otherwise changed.
+** If it fails, this function proceeds as if it had not been attempted.
+** The page is loaded either way.
+*/
+SQLITE_PRIVATE int sqlite3HctFilePageGetPeer(HctFile *pFile, u32 iPg, HctFilePage *pPg){
+  const u64 mask = (HCT_PMF_LOGICAL_EVICTED|HCT_PMF_LOGICAL_RECOVERED);
+  int rc = hctFileUpdateMappingForSlot(pFile, iPg);
+  if( rc==SQLITE_OK ){
+    u64 iVal = hctFilePagemapGet(pFile->pMapping, iPg);
+    if( (iVal & mask)==mask && inject_cas_failure()==0 ){
+      hctFilePagemapSet(pFile, iPg, iVal, iVal & ~mask);
+    }
+    rc = sqlite3HctFilePageGet(pFile, iPg, pPg);
+  }
+  return rc;
 }
 
 SQLITE_PRIVATE int sqlite3HctFilePageIsEvicted(HctFile *pFile, u32 iPgno){
@@ -286317,6 +286403,22 @@ SQLITE_PRIVATE int sqlite3HctFileRecoverFreelists(
     ){
       sqlite3HctPManServerInit(&rc, pPManServer, iSafeTid, iPg, 1);
     }
+
+    /* If the EVICTED flag is set for logical page iPg, it was set by a
+    ** writer that did not complete its operation before the system was
+    ** shut down. Set the RECOVERED flag as well, so that the page may be
+    ** returned to normal use if it is found to still be linked into its
+    ** list (see sqlite3HctFilePageGetPeer()).  */
+    if( (iVal & HCT_PMF_LOGICAL_EVICTED)
+     && (iVal & HCT_PMF_LOGICAL_RECOVERED)==0
+     && iPg<=nPg2
+     && iPg>=HCT_FIRST_LOGICAL
+    ){
+      u64 *pPtr = hctPagemapPtr(pMapping, iPg);
+      while( !hctBoolCAS64(pPtr, iVal, iVal|HCT_PMF_LOGICAL_RECOVERED) ){
+        iVal = HctAtomicLoad(pPtr);
+      }
+    }
   }
 
   return rc;
@@ -286656,7 +286758,7 @@ SQLITE_PRIVATE i64 sqlite3HctFilePageCount(HctFile *pFile){
 "    physical_in_use BOOLEAN,"   \
 "    logical_in_use BOOLEAN,"    \
 "    logical_evicted BOOLEAN,"   \
-"    logical_irrevicted BOOLEAN,"\
+"    logical_recovered BOOLEAN,"\
 "    logical_is_root BOOLEAN"    \
 "  );"
 
@@ -286828,8 +286930,8 @@ static int pgmapColumn(
       sqlite3_result_int64(ctx, (pCur->iVal & HCT_PMF_LOGICAL_EVICTED)?1:0);
       break;
     }
-    case 6: {  /* logical_irrevicted */
-      sqlite3_result_int64(ctx, (pCur->iVal & HCT_PMF_LOGICAL_IRREVICTED)?1:0);
+    case 6: {  /* logical_recovered */
+      sqlite3_result_int64(ctx, (pCur->iVal & HCT_PMF_LOGICAL_RECOVERED)?1:0);
       break;
     }
     case 7: {  /* logical_is_root */
@@ -286940,7 +287042,7 @@ static int pgmapBestIndex(
 **   apVal[5]: physical_in_use
 **   apVal[6]: logical_in_use
 **   apVal[7]: logical_evicted
-**   apVal[8]: logical_irrevicted
+**   apVal[8]: logical_recovered
 **   apVal[9]: logical_is_root
 */
 static int pgmapUpdate(
@@ -286959,7 +287061,7 @@ static int pgmapUpdate(
   int bPhysicalInUse = 0;
   int bLogicalInUse = 0;
   int bLogicalEvicted = 0;
-  int bLogicalIrrevicted = 0;
+  int bLogicalRecovered = 0;
   int bLogicalIsRoot = 0;
 
   if( nVal==1 || sqlite3_value_type(apVal[0])!=SQLITE_INTEGER ){
@@ -286971,14 +287073,14 @@ static int pgmapUpdate(
   bPhysicalInUse = sqlite3_value_int(apVal[5]);
   bLogicalInUse = sqlite3_value_int(apVal[6]);
   bLogicalEvicted = sqlite3_value_int(apVal[7]);
-  bLogicalIrrevicted = sqlite3_value_int(apVal[8]);
+  bLogicalRecovered = sqlite3_value_int(apVal[8]);
   bLogicalIsRoot = sqlite3_value_int(apVal[9]);
 
   val = iValue & HCT_PAGEMAP_VMASK;
   val |= (bPhysicalInUse ? HCT_PMF_PHYSICAL_IN_USE : 0);
   val |= (bLogicalInUse ? HCT_PMF_LOGICAL_IN_USE : 0);
   val |= (bLogicalEvicted ? HCT_PMF_LOGICAL_EVICTED : 0);
-  val |= (bLogicalIrrevicted ? HCT_PMF_LOGICAL_IRREVICTED : 0);
+  val |= (bLogicalRecovered ? HCT_PMF_LOGICAL_RECOVERED : 0);
   val |= (bLogicalIsRoot ? HCT_PMF_LOGICAL_IS_ROOT : 0);
 
   pPtr = hctPagemapPtr(pFile->pMapping, iSlot);
@@ -287272,8 +287374,6 @@ struct HctDbWriter {
   HctFilePage fanpg;
 
   int bDoCleanup;
-  int nEvictLocked;
-  u32 iEvictLockedPgno;
 
   HctDbOverflowArray delOvfl;     /* Overflow chains to free on write */
   HctDbOverflowArray insOvfl;     /* Overflow chains to free on don't-write */
@@ -288977,7 +289077,7 @@ int hctDbCsrSeek(
       /* Test if it is necessary to skip to the peer node. */
       if( rc==SQLITE_OK && i2>=0 && i2==pHdr->nEntry-1 && pHdr->iPeerPg!=0 ){
         HctFilePage peer;
-        rc = sqlite3HctFilePageGet(pFile, pHdr->iPeerPg, &peer);
+        rc = sqlite3HctFilePageGetPeer(pFile, pHdr->iPeerPg, &peer);
         if( rc==SQLITE_OK ){
           int bGotoPeer;
           if( pRec ){
@@ -290430,8 +290530,6 @@ static int hctDbMinCellsPerIntkeyNode(int pgsz){
   return (pgsz - sizeof(HctDbIntkeyNode)) / (3*sizeof(HctDbIntkeyNodeEntry));
 }
 
-static int hctDbIrrevocablyEvictPage(HctDatabase *pDb, HctDbWriter *p);
-
 static int hctDbOverflowArrayFree(HctDatabase *pDb, HctDbOverflowArray *p){
   int ii = 0;
 
@@ -290509,7 +290607,7 @@ static void hctDbWriterCleanup(
   HctDbWriter *p,
   int bRevert
 ){
-  assert( p->iEvictLockedPgno==0 || bRevert );
+  UNUSED_PARAMETER(pRc);
   if( p->bDoCleanup ){
     int ii;
 
@@ -290567,26 +290665,7 @@ static void hctDbWriterCleanup(
     p->fp.aKey = 0;
     HCT_DB_TIMER_STOP(pDb, HCT_DB_TIMER_DBINSERTFLUSH_DISCARDPG_RELEASE);
 
-    HCT_DB_TIMER_START(pDb, HCT_DB_TIMER_DBINSERTFLUSH_EVICTLOCKED);
-    if( p->iEvictLockedPgno ){
-      assert( p->writecsr.iRoot );
-      assert( bRevert );
-      p->nEvictLocked++;
-      if( p->nEvictLocked>=pDb->pConfig->nTryBeforeUnevict ){
-        int rc = SQLITE_OK;
-        p->nEvictLocked = -1;
-        rc = hctDbIrrevocablyEvictPage(pDb, p);
-        p->nEvictLocked = 0;
-        if( rc!=SQLITE_OK && (*pRc==SQLITE_OK || *pRc==SQLITE_LOCKED) ){
-           *pRc = rc;
-        }
-      }
-    }else{
-      p->nEvictLocked = 0;
-    }
-    p->iEvictLockedPgno = 0;
     p->bAppend = 0;
-    HCT_DB_TIMER_STOP(pDb, HCT_DB_TIMER_DBINSERTFLUSH_EVICTLOCKED);
 
     /* Free/zero various buffers and caches */
     HCT_DB_TIMER_START(pDb, HCT_DB_TIMER_DBINSERTFLUSH_CSRCLEANUP);
@@ -290683,30 +290762,6 @@ static int hctDbTruncateRecord(
 }
 #endif
 
-/*
-** This is a wrapper around:
-**
-**   sqlite3HctFilePageEvict(pPg, 0);
-**
-** If the call fails with SQLITE_LOCKED because page pPg has been evicted,
-** HctDbWriter.iEvictLockedPgno is set to the logical page number of pPg.
-*/
-static int hctDbFilePageEvict(HctDbWriter *p, HctFilePage *pPg){
-  int rc = sqlite3HctFilePageEvict(pPg, 0);
-  if( rc==SQLITE_LOCKED && sqlite3HctFilePageIsEvicted(pPg->pFile, pPg->iPg) ){
-    p->iEvictLockedPgno = pPg->iPg;
-  }
-  return rc;
-}
-
-static int hctDbFilePageCommit(HctDbWriter *p, HctFilePage *pPg){
-  int rc = sqlite3HctFilePageCommit(pPg);
-  if( rc==SQLITE_LOCKED && sqlite3HctFilePageIsEvicted(pPg->pFile, pPg->iPg) ){
-    p->iEvictLockedPgno = pPg->iPg;
-  }
-  return rc;
-}
-
 static int hctDbInsertFlushWrite(HctDatabase *pDb, HctDbWriter *p){
   int rc = SQLITE_OK;
   int ii;
@@ -290754,12 +290809,12 @@ static int hctDbInsertFlushWrite(HctDatabase *pDb, HctDbWriter *p){
   HCT_DB_TIMER_START(pDb, HCT_DB_TIMER_DBINSERTFLUSH_COMMIT);
   assert( p->writepg.nPg>0 );
   for(ii=p->writepg.nPg-1; rc==SQLITE_OK && ii>=0; ii--){
-    rc = hctDbFilePageCommit(p, &p->writepg.aPg[ii]);
+    rc = sqlite3HctFilePageCommit(&p->writepg.aPg[ii]);
   }
 
   /* If there is one, write the new root page to disk */
   if( rc==SQLITE_OK && root.iPg ){
-    rc = hctDbFilePageCommit(p, &root);
+    rc = sqlite3HctFilePageCommit(&root);
     sqlite3HctFilePageRelease(&root);
   }
   HCT_DB_TIMER_STOP(pDb, HCT_DB_TIMER_DBINSERTFLUSH_COMMIT);
@@ -291337,103 +291392,6 @@ static int hctDbFindLhsPeer(
 }
 
 /*
-** When writing to the database, if the writer finds that the leaf page
-** being written has already been evicted, the writer abandons the current
-** write and retries it - just as if a CAS operation to write the leaf failed.
-** But, if a crash and recovery have occurred, it is possible that the leaf
-** was marked as evicted before the crash and there is no writer thread that
-** will ever update the tree to finish removing the page from it. In this
-** case our writer could end up in an infinite loop.
-**
-** To avoid this, if a writer hits this condition HctConfig.nTryBeforeUnevict
-** times in a row, it fixes the tree itself. Assuming the page marked evicted
-** is page E, it:
-**
-**    1. Loads the LHS peer of page E, page L.
-**
-**    2. Marks page E as "irrevocably evicted". This means that even if the
-**       writer thread that marked it as evicted is still floating around,
-**       it cannot unevict page E.
-**
-**    3. Copies the contents of page E to a new logical page.
-**
-**    4. Updates page L so that its peer pointer points to the new page.
-**
-**    5. Updates the parent list to remove the pointer to page E and add
-**       the pointer to page L.
-**
-** In step 1, it may turn out that page L has also already been evicted. In
-** this case the algorithm above is run recursively, with E=L until page E
-** and all evicted pages immediately to its left have been replaced.
-*/
-static int hctDbIrrevocablyEvictPage(HctDatabase *pDb, HctDbWriter *p){
-  int rc = SQLITE_OK;
-  u32 iLocked = p->iEvictLockedPgno;
-  int bDone = 0;
-
-  KeyInfo *pKeyInfo = sqlite3KeyInfoRef(p->writecsr.pKeyInfo);
-  u32 iRoot = p->writecsr.iRoot;
-
-  sqlite3HctFileDebugPrint(pDb->pFile,"BEGIN forced eviction of %d\n", iLocked);
-
-  p->iEvictLockedPgno = 0;
-  do {
-    HctFilePage pg1;
-    HctFilePage pg0;
-    memset(&pg0, 0, sizeof(pg0));
-    if( p->writecsr.iRoot==0 ){
-      hctDbCsrInit(pDb, iRoot, pKeyInfo, &p->writecsr);
-    }
-    rc = sqlite3HctFilePageGet(pDb->pFile, iLocked, &pg1);
-    while( rc==SQLITE_OK ){
-      rc = hctDbFindLhsPeer(pDb, p, &pg1, &pg0);
-      if( rc ) break;
-      if( 0==sqlite3HctFilePageIsEvicted(pg0.pFile, pg0.iPg) ) break;
-      sqlite3HctFilePageRelease(&pg1);
-      pg1 = pg0;
-      memset(&pg0, 0, sizeof(pg0));
-    }
-
-    if( rc==SQLITE_OK ){
-      bDone = (pg1.iPg==iLocked);
-      sqlite3HctFileDebugPrint(
-          pDb->pFile, "forcing write of %d->%d\n", pg0.iPg, pg1.iPg
-      );
-
-      rc = sqlite3HctFilePageEvict(&pg1, 1);
-      if( rc==SQLITE_OK ){
-        rc = sqlite3HctFilePageWrite(&pg0);
-      }
-      if( rc==SQLITE_OK ){
-        hctMemcpy(pg0.aNew, pg0.aOld, pDb->pgsz);
-        p->writepg.aPg[0] = pg0;
-        p->writepg.nPg = 1;
-        rc = hctDbExtendWriteArray(pDb, p, 1, 1);
-      }
-
-      p->bDoCleanup = 1;
-      if( rc==SQLITE_OK ){
-        hctMemcpy(p->writepg.aPg[1].aNew, pg1.aOld, pDb->pgsz);
-        p->discardpg.aPg[0] = pg1;
-        p->discardpg.nPg = 1;
-        rc = hctDbInsertFlushWrite(pDb, p);
-      }else{
-        hctDbWriterCleanup(&rc, pDb, p, 1);
-      }
-
-    }else{
-      sqlite3HctFilePageRelease(&pg0);
-      sqlite3HctFilePageRelease(&pg1);
-    }
-  }while( rc==SQLITE_OK && bDone==0 );
-
-  sqlite3KeyInfoUnref(pKeyInfo);
-  sqlite3HctFileDebugPrint(pDb->pFile,"END forced eviction of %d\n", iLocked);
-
-  return rc;
-}
-
-/*
 **
 */
 static int hctDbLoadPeers(HctDatabase *pDb, HctDbWriter *p, int *piPg){
@@ -291452,7 +291410,7 @@ static int hctDbLoadPeers(HctDatabase *pDb, HctDbWriter *p, int *piPg){
       ** successfully evict the page here, then of course no other thread
       ** can - which guarantees that the seek operation below really does
       ** find the left-hand peer (assuming the db is not corrupt).  */
-      rc = hctDbFilePageEvict(p, pPage0);
+      rc = sqlite3HctFilePageEvict(pPage0);
 
       /* Assuming the LOGICAL_EVICTED flag was successfully set, seek
       ** cursor csr to the leaf page immediately to the left of pPage0. */
@@ -291481,10 +291439,14 @@ static int hctDbLoadPeers(HctDatabase *pDb, HctDbWriter *p, int *piPg){
     if( rc==SQLITE_OK && iRight ){
       HctFilePage *pCopy = &p->discardpg.aPg[p->discardpg.nPg];
 
-      rc = sqlite3HctFilePageGet(pDb->pFile, iRight, pCopy);
+      /* Page iRight is reached via the peer pointer of the current version
+      ** of the page being written, so sqlite3HctFilePageGetPeer() may be
+      ** used. If iRight was left EVICTED by a writer that crashed, this
+      ** returns it to normal use so that it can be evicted below. */
+      rc = sqlite3HctFilePageGetPeer(pDb->pFile, iRight, pCopy);
       if( rc==SQLITE_OK ){
         /* Evict the page immediately */
-        rc = hctDbFilePageEvict(p, pCopy);
+        rc = sqlite3HctFilePageEvict(pCopy);
         if( rc!=SQLITE_OK ){
           sqlite3HctFilePageRelease(pCopy);
         }else{
@@ -294513,6 +294475,7 @@ SQLITE_PRIVATE int sqlite3HctDbCsrLast(HctDbCsr *pCsr){
   HctFile *pFile = pCsr->pDb->pFile;
   u32 iPg = pCsr->iRoot;
   HctDbPageHdr *pPg = 0;
+  int bPeer = 0;
 
   rc = hctDbCsrScanFinish(pCsr);
   if( rc==SQLITE_OK ){
@@ -294521,14 +294484,22 @@ SQLITE_PRIVATE int sqlite3HctDbCsrLast(HctDbCsr *pCsr){
     rc = hctDbCsrScanStart(pCsr, 0, LARGEST_INT64);
   }
 
-  /* Find the last page in the leaf page list. */
+  /* Find the last page in the leaf page list. Variable bPeer is set to
+  ** true when page iPg is reached by following a peer pointer, or false
+  ** if it is the root page or the child of a page in the previous list. */
   while( 1 ){
-    rc = sqlite3HctFilePageGet(pFile, iPg, &pCsr->pg);
+    if( bPeer ){
+      rc = sqlite3HctFilePageGetPeer(pFile, iPg, &pCsr->pg);
+    }else{
+      rc = sqlite3HctFilePageGet(pFile, iPg, &pCsr->pg);
+    }
     if( rc!=SQLITE_OK ) break;
 
     pPg = (HctDbPageHdr*)pCsr->pg.aOld;
+    bPeer = 0;
     if( pPg->iPeerPg ){
       iPg = pPg->iPeerPg;
+      bPeer = 1;
     }else if( pPg->nHeight==0 ){
       break;
     }else{
@@ -294615,8 +294586,17 @@ static int hctDbCsrGotoPeer(HctDbCsr *pCsr, int iCell){
   iPeerPg = hctPagePeer(pPg->aOld);
 
   if( iPeerPg ){
+    HctFile *pFile = pCsr->pDb->pFile;
     sqlite3HctFilePageRelease(pPg);
-    rc = sqlite3HctFilePageGet(pCsr->pDb->pFile, iPeerPg, pPg);
+    if( pRange ){
+      /* The page loaded into a range cursor may be a historical version
+      ** of a page, which may contain a peer pointer to a page that is no
+      ** longer linked into its list. So sqlite3HctFilePageGetPeer() may
+      ** not be used here.  */
+      rc = sqlite3HctFilePageGet(pFile, iPeerPg, pPg);
+    }else{
+      rc = sqlite3HctFilePageGetPeer(pFile, iPeerPg, pPg);
+    }
 
     HCT_EXTRA_LOGGING(pCsr->pDb, (
         "jump to peer page %lld (physical %lld) %s", iPeerPg, pPg->iOldPg,
@@ -294790,10 +294770,10 @@ static int hctDbCsrGoLeft(HctDbCsr *pCsr, int bFullSeek){
         assert( bExact==0 || k.pKey==0 );
         assert( pCsr->eDir==BTREE_DIR_REVERSE );
       }else{
-        int res = 0;
+        int bExact = 0;
         int nHeight = ((HctDbPageHdr*)pCsr->pg.aOld)->nHeight;
-        rc = hctDbCsrSeek(pCsr, 0, nHeight, k.pKey, k.iKey, &res);
-        assert( rc!=SQLITE_OK || res<0 || res==0 );
+        rc = hctDbCsrSeek(pCsr, 0, nHeight, k.pKey, k.iKey, &bExact);
+        assert( rc!=SQLITE_OK || bExact==0 || k.pKey==0 );
       }
     }
 

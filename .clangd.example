@@ -10,7 +10,6 @@ CompileFlags:
     - --include=/Users/<username>/Expensidev/Bedrock/libstuff/SRandom.h
     - --include=/Users/<username>/Expensidev/Bedrock/libstuff/SData.h
     - --include=/Users/<username>/Expensidev/Bedrock/sqlitecluster/SQLitePool.h
-    - -I/Users/<username>/Expensidev/Bedrock/mbedtls/include
     - -DUSE_OS_TZDB=1
     - -Wall
     - -Werror

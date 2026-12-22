@@ -210,7 +210,7 @@ bool SQLite::validateDBFormat(const string& filename, bool hctree)
     return hctree;
 }
 
-sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree)
+sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool hctree, bool isInitialConnection)
 {
     sqlite3* db;
     string completeFilename = filename;
@@ -222,28 +222,55 @@ sqlite3* SQLite::initializeDB(const string& filename, int64_t mmapSizeGB, bool h
 
     static constexpr int retryIntervalSeconds = 5;
     static constexpr int maxRetrySeconds = 15 * 60;
+
+    // Termination signals are blocked and recorded by the signal thread, and nothing inspects them until after the
+    // server is constructed, so we need to check for them while we retry or the process ignores SIGTERM for the whole
+    // retry period.
+    const auto exitIfTerminationRequested = []() {
+        if (STerminationSignalCount()) {
+            SINFO("Received termination signal while waiting for the database lock, exiting.");
+
+            // Exiting destroys the global signal thread, which aborts the process if that thread is still joinable.
+            SStopSignalThread();
+            exit(0);
+        }
+    };
     int result;
+    bool didOpen = false;
     int elapsedSeconds = 0;
     while (true) {
         result = sqlite3_open_v2(completeFilename.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, NULL);
+        didOpen = result == SQLITE_OK;
+
+        // Opening a WAL2 database doesn't lock it, but reading it does. When a previous process closes its last
+        // connection, it holds an exclusive lock while it checkpoints the WAL, so the initial connection reads the
+        // schema here to wait for that lock too. Copied connections open while the initial connection holds its shared
+        // lock, which keeps any other process from taking an exclusive one.
+        if (didOpen && isInitialConnection && !hctree) {
+            result = sqlite3_exec(db, "SELECT 1 FROM sqlite_master LIMIT 1", nullptr, nullptr, nullptr);
+        }
         if (result != SQLITE_BUSY || elapsedSeconds >= maxRetrySeconds) {
             break;
         }
-        SWARN("sqlite3_open_v2 returned SQLITE_BUSY opening '" << filename << "' (database locked), retrying in "
-              << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
-        sqlite3_close_v2(db);
-
-        // Termination signals are blocked and recorded by the signal thread, and nothing inspects them until after the
-        // server is constructed, so we need to check for them here or the process ignores SIGTERM for the whole retry
-        // period.
-        if (STerminationSignalCount()) {
-            SINFO("Received termination signal while waiting for the database lock, exiting.");
-            exit(0);
+        if (didOpen) {
+            SINFO("Reading '" << filename << "' returned SQLITE_BUSY (database locked), retrying in "
+                  << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
+        } else {
+            SWARN("sqlite3_open_v2 returned SQLITE_BUSY opening '" << filename << "' (database locked), retrying in "
+                  << retryIntervalSeconds << "s (waited " << elapsedSeconds << "s so far).");
         }
+        sqlite3_close_v2(db);
+        exitIfTerminationRequested();
         sleep(retryIntervalSeconds);
         elapsedSeconds += retryIntervalSeconds;
+
+        // A signal that arrives during the sleep must stop the next attempt, which could otherwise succeed and continue
+        // startup, or be the last one and abort.
+        exitIfTerminationRequested();
     }
-    if (result) {
+    if (result && didOpen) {
+        SERROR("Reading '" << filename << "' returned " << result << ", Extended error code: " << sqlite3_extended_errcode(db));
+    } else if (result) {
         SERROR("sqlite3_open_v2 returned " << result << ", Extended error code: " << sqlite3_extended_errcode(db));
     }
 
@@ -457,7 +484,7 @@ SQLite::SQLite(const string& filename, int cacheSize, int maxJournalSize,
     _filename(initializeFilename(filename)),
     _maxJournalSize(maxJournalSize),
     _hctree(validateDBFormat(_filename, hctree)),
-    _db(initializeDB(_filename, mmapSizeGB, _hctree)),
+    _db(initializeDB(_filename, mmapSizeGB, _hctree, true)),
     _journalNames(initializeJournal(_db, minJournalTables, _hctree)),
     // Note that it's significant that _sharedData is initialized after _hctree, _db, and _journalNames.
     // initializeSharedData is a member function, and it will operate on these member variables. If they are not set when it's called,
@@ -481,7 +508,7 @@ SQLite::SQLite(const SQLite& from) :
     _filename(from._filename),
     _maxJournalSize(from._maxJournalSize),
     _hctree(from._hctree),
-    _db(initializeDB(_filename, from._mmapSizeGB, false)), // Create a *new* DB handle from the same filename, don't copy the existing handle.
+    _db(initializeDB(_filename, from._mmapSizeGB, false, false)), // Create a *new* DB handle from the same filename, don't copy the existing handle.
     _journalNames(from._journalNames),
     _sharedData(from._sharedData),
     _transactionTimer("transaction timer"),
@@ -2206,46 +2233,51 @@ void SQLite::SharedData::initializeCommitState(const CommitState& state)
     lastCommittedHash = state.hash;
 }
 
-template<typename Iterator, typename GetHash>
-Iterator SQLite::SharedData::advanceContiguousCommits(Iterator first, Iterator end, GetHash getHash)
+void SQLite::SharedData::recordCommit(CommitID id, const string& hash)
 {
-    CommitID contiguous = commitCount;
-    while (first != end && first->first == contiguous + 1) {
-        contiguous = first->first;
-        const string& hash = invoke(getHash, first->second);
-        if (!hash.empty()) {
-            hashCommitID = contiguous;
-            lastCommittedHash = hash;
-        }
-        ++first;
+    SASSERT(id > commitCount);
+    if (id != commitCount + 1) {
+        SASSERT(_outOfOrderCommits.emplace(id, hash).second);
+        return;
     }
+    CommitID contiguous = id;
+    if (!hash.empty()) {
+        hashCommitID = id;
+        lastCommittedHash = hash;
+    }
+    auto next = _outOfOrderCommits.begin();
+    while (next != _outOfOrderCommits.end() && next->first == contiguous + 1) {
+        contiguous = next->first;
+        if (!next->second.empty()) {
+            hashCommitID = contiguous;
+            lastCommittedHash = next->second;
+        }
+        ++next;
+    }
+    _outOfOrderCommits.erase(_outOfOrderCommits.begin(), next);
     commitCount = contiguous;
-    return first;
 }
 
 void SQLite::SharedData::recordLocalCommit(CommitID id, CommittedTransaction transaction)
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
-    SASSERT(id > commitCount);
-    auto [it, inserted] = _committedTransactions.emplace(id, move(transaction));
-    SASSERT(inserted);
-    advanceContiguousCommits(it, _committedTransactions.end(), &CommittedTransaction::hash);
+    recordCommit(id, transaction.hash);
+    _committedTransactions.emplace_back(id, move(transaction));
 }
 
 void SQLite::SharedData::recordReplicationCommit(uint64_t commitID, const string& commitHash)
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
-    SASSERT(commitID > commitCount);
-    SASSERT(_outOfOrderCommits.emplace(commitID, commitHash).second);
-    const auto firstGap = advanceContiguousCommits(_outOfOrderCommits.begin(), _outOfOrderCommits.end(), identity{});
-    _outOfOrderCommits.erase(_outOfOrderCommits.begin(), firstGap);
+    recordCommit(commitID, commitHash);
 }
 
 void SQLite::SharedData::discardOutOfOrderCommits()
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     _outOfOrderCommits.clear();
-    _committedTransactions.erase(_committedTransactions.upper_bound(commitCount), _committedTransactions.end());
+    erase_if(_committedTransactions, [&](const auto& entry) {
+        return entry.first > commitCount;
+    });
 }
 
 SQLite::CommitState SQLite::SharedData::getCommitState() const
@@ -2258,14 +2290,7 @@ SQLite::CommittedTransactions SQLite::SharedData::popCommittedTransactions()
 {
     lock_guard<decltype(_internalStateMutex)> lock(_internalStateMutex);
     CommittedTransactions result;
-    const CommitID contiguous = commitCount;
-    if (_committedTransactions.empty() || _committedTransactions.rbegin()->first <= contiguous) {
-        result.swap(_committedTransactions);
-    } else {
-        while (_committedTransactions.begin()->first <= contiguous) {
-            result.insert(result.end(), _committedTransactions.extract(_committedTransactions.begin()));
-        }
-    }
+    result.swap(_committedTransactions);
     return result;
 }
 

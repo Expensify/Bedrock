@@ -75,11 +75,9 @@ private:
     void prePoll(fd_map& fdm, Transaction& transaction);
 
     // Default timeout for HTTPS requests is 5 minutes.This can be changed on any call to postPoll.
-    // This is a total amount of milliseconds of idle activity since the last send on a socket before killing it.
+    // This is the total idle time since the last send on a socket before killing it.
     // The purpose of this is to be able to shut down when no activity is happening.
-    void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, uint64_t timeoutMS = (5 * 60 * 1000));
-
-    void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout);
+    void postPoll(fd_map& fdm, Transaction& transaction, uint64_t& nextActivity, chrono::milliseconds timeout = chrono::minutes(5));
 
     static int getHTTPResponseCode(const string& methodLine, const int defaultStatusCode = 400);
 

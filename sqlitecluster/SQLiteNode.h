@@ -63,6 +63,7 @@ class SQLiteNode : public STCPManager {
     // This exists to expose internal state to a test harness. It is not used otherwise.
     friend struct SQLiteNodeTest;
     friend struct SQLiteNodeJournalRollbackTest;
+    friend struct SQLiteNodeBroadcastTest;
     friend struct SQLiteNodeSyncReplayTest;
     friend class SQLiteNodeTester;
 
@@ -195,10 +196,21 @@ private:
 
     static const vector<SQLitePeer*> _initPeers(const string& peerList);
 
+    struct PendingSubscription
+    {
+        SQLite::CommitState from;
+        uint64_t through;
+        uint64_t deadline;
+        vector<SData> live;
+        size_t payloadBytes = 0;
+    };
+    void _finishSubscription(SQLitePeer* peer, const PendingSubscription& subscription);
+
     // Queue a SYNCHRONIZE message based on the current state of the node, thread-safe, but you need to pass the
     // *correct* DB for the thread that's making the call (i.e., you can't use the node's internal DB from a worker
     // thread with a different DB object) - which is why this is static.
-    static void _queueSynchronize(const SQLiteNode* const node, SQLitePeer* peer, SQLite& db, SData& response, bool sendAll, uint64_t timeoutAfterUS = 0);
+    static void _queueSynchronize(const SQLiteNode* const node, SQLitePeer* peer, SQLite& db, SData& response, bool sendAll, uint64_t timeoutAfterUS = 0,
+                                  const PendingSubscription* subscription = nullptr);
 
     bool _isNothingBlockingShutdown() const;
     bool _majoritySubscribed() const;
@@ -219,6 +231,7 @@ private:
 
     void _enqueueReplication(SQLitePeer* peer, SData message);
     void _failReplication(SQLitePeer* peer, const SData& command, const string& reason);
+    bool _useParallelReplication() const;
 
     // Called with _replicateMutex held. Only commits whose required snapshots are already present are allowed to
     // use a replication thread.
@@ -249,8 +262,8 @@ private:
     // Stores the `CommandPortBlocked` header from a LOGIN or STATE message on the peer.
     void _updatePeerCommandPortBlocked(SQLitePeer* peer, const SData& message);
 
-    // A single replication thread serially applies replicated commits, except experimental
-    //  HC-Tree nodes use up to 16 threads.
+    // Only experimental HC-Tree nodes with -parallelCommits use up to 16 replication threads.
+    // All other nodes apply replicated commits serially on one thread.
     void _replicate(size_t threadID);
     void _startReplication();
     void _stopReplication();
@@ -264,7 +277,7 @@ private:
 
     // Broadcasts our current state, priority, and command port block status to all peers.
     void _sendSTATE();
-    void _sendToAllPeers(const SData& message, bool subscribedOnly = false);
+    void _sendToAllPeers(const SData& message);
     void _sendToPeer(SQLitePeer* peer, const SData& message);
 
     // Choose the best peer to synchronize from. If no other peer is logged in, or no logged in peer has a higher
@@ -334,9 +347,9 @@ private:
     // We show this time in a log line as a diagnostic message.
     atomic<uint64_t> _lastLostQuorum = 0;
 
-    // Store the ID of the last transaction that we replicated to peers. Whenever we do an update, we will try and send
-    // any new committed transactions to peers, and update this value.
-    uint64_t _lastSentTransactionID;
+    // Owned by the sync thread. The largest ID broadcast can be ahead of the contiguous journal prefix.
+    uint64_t _highestBroadcastID = 0;
+    map<SQLitePeer*, PendingSubscription> _pendingSubscriptions;
 
     // Pointer to the peer that is the leader. Null if we're the leader, or if we don't have a leader yet.
     atomic<SQLitePeer*> _leadPeer;
