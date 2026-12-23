@@ -2394,9 +2394,8 @@ bool SQLiteNode::_handlePrepareTransaction(SQLite& db, SQLitePeer* peer, const S
     if (_state == SQLiteNodeState::FOLLOWING && _priority) {
         uint64_t currentCommitCount = db.getCommitCount();
         if (currentCommitCount % MIN_APPROVE_FREQUENCY == 0) {
-            SData response("FOLLOWER_STATUS");
-            if (_leadPeer) {
-                _sendToPeer(_leadPeer, response);
+            if (auto* leader = _leadPeer.load()) {
+                _sendToPeer(leader, SData("FOLLOWER_STATUS"));
             }
         }
     } else if (_state == SQLiteNodeState::FOLLOWING) {
