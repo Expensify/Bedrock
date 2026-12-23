@@ -1074,6 +1074,28 @@ struct SQLiteNodeTest : tpunit::TestFixture
         node._onDisconnect(leader);
         node.update();
         EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
+        EXPECT_TRUE(node._blockedCommandPortForBeingBehind);
+        EXPECT_EQUAL(testServer.commandPortUnblockReasons, list<string>{"COMMITS_LAGGING_BEHIND"});
+
+        // Keep the block until we're less than 1,000 commits behind the new leader.
+        other->state = SQLiteNodeState::LEADING;
+        other->setCommit(node.getCommitCount() + 1'000, state["Hash"], state.calcU64("HashCommitID"));
+        node._leadPeer = other;
+        node._changeState(SQLiteNodeState::SUBSCRIBING);
+        node.update();
+        EXPECT_TRUE(node._blockedCommandPortForBeingBehind);
+        other->setCommit(node.getCommitCount() + 999, state["Hash"], state.calcU64("HashCommitID"));
+        node.update();
+        EXPECT_FALSE(node._blockedCommandPortForBeingBehind);
+
+        // Becoming leader also clears the block, even though there's no peer to compare against.
+        node._onMESSAGE(other, state);
+        EXPECT_TRUE(node._blockedCommandPortForBeingBehind);
+        other->reset();
+        node._onDisconnect(other);
+        EXPECT_TRUE(node._blockedCommandPortForBeingBehind);
+        node._changeState(SQLiteNodeState::LEADING);
+        node.update();
         EXPECT_FALSE(node._blockedCommandPortForBeingBehind);
     }
 
