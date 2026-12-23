@@ -1,7 +1,20 @@
 #include "BedrockCore.h"
+#include "BedrockMetrics.h"
 #include "BedrockPlugin.h"
 #include "BedrockServer.h"
 #include <libstuff/libstuff.h>
+
+namespace {
+void recordCommandTimeout(const unique_ptr<BedrockCommand>& command)
+{
+    GlobalRecordMetric(Metric{
+            .name = "bedrock.command.timeouts",
+            .type = MetricType::Counter,
+            .value = 1,
+            .tags = {{"command", MetricCommandName(command->request)}},
+    });
+}
+}
 
 BedrockCore::BedrockCore(SQLite& db, const BedrockServer& server) : SQLiteCore(db), _server(server)
 {
@@ -54,6 +67,7 @@ chrono::microseconds BedrockCore::getRemainingTime(const unique_ptr<BedrockComma
         } else {
             SALERT("Command " << command->request.methodLine << " timed out.");
         }
+        recordCommandTimeout(command);
         STHROW("555 Timeout");
     }
 
@@ -122,6 +136,7 @@ void BedrockCore::prePeekCommand(unique_ptr<BedrockCommand>& command, bool isBlo
                 }
             }
         } catch (const SQLite::timeout_error& e) {
+            recordCommandTimeout(command);
             // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
             if (!command->shouldSuppressTimeoutWarnings()) {
                 SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
@@ -194,6 +209,7 @@ BedrockCore::RESULT BedrockCore::peekCommand(unique_ptr<BedrockCommand>& command
                 return RESULT::SHOULD_PROCESS;
             }
         } catch (const SQLite::timeout_error& e) {
+            recordCommandTimeout(command);
             // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
             if (!command->shouldSuppressTimeoutWarnings()) {
                 SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
@@ -295,6 +311,7 @@ BedrockCore::RESULT BedrockCore::processCommand(unique_ptr<BedrockCommand>& comm
                 _throwIfAborted(command);
                 SDEBUG("Plugin '" << command->getName() << "' processed command '" << request.methodLine << "'");
             } catch (const SQLite::timeout_error& e) {
+                recordCommandTimeout(command);
                 if (!command->shouldSuppressTimeoutWarnings()) {
                     SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
                 }
@@ -413,6 +430,7 @@ void BedrockCore::postProcessCommand(unique_ptr<BedrockCommand>& command, bool i
                 }
             }
         } catch (const SQLite::timeout_error& e) {
+            recordCommandTimeout(command);
             // Some plugins want to alert timeout errors themselves, and make them silent on bedrock.
             if (!command->shouldSuppressTimeoutWarnings()) {
                 SALERT("Command " << command->request.methodLine << " timed out after " << e.time() / 1000 << "ms.");
