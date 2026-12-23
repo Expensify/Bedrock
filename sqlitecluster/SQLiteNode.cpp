@@ -2311,9 +2311,13 @@ void SQLiteNode::_reconnectPeer(SQLitePeer* peer)
 
 void SQLiteNode::_reconnectAll()
 {
-    // Loop across and reconnect
     for (auto peer : _peerList) {
         _reconnectPeer(peer);
+    }
+
+    // update() can run before the socket close callback. End this replay now so it can't finish on a closed connection.
+    if (_pendingSynchronization.has_value()) {
+        _onDisconnect(_state == SQLiteNodeState::SUBSCRIBING ? _leadPeer.load() : _syncPeer);
     }
 }
 
