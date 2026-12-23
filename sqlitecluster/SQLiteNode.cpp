@@ -85,6 +85,7 @@ const size_t SQLiteNode::PARALLEL_REPLICATION_THREADS{
     clamp<size_t>(thread::hardware_concurrency() / 2, 2, 16)
 };
 const uint64_t SQLiteNode::MAX_REPLICATION_AHEAD{4096};
+static constexpr auto SOCKET_ERROR_REASON = "socket error";
 
 const vector<SQLitePeer*> SQLiteNode::_initPeers(const string& peerListString)
 {
@@ -1589,7 +1590,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
 
             _enqueueReplication(peer, message);
         } else if (SIEquals(message.methodLine, "RECONNECT") && (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer))) {
-            _onPeerError(peer);
+            _onPeerError(peer, message["Reason"] == SOCKET_ERROR_REASON);
         } else if (SIEquals(message.methodLine, "FOLLOWER_STATUS")) {
             // This tells the leader how much data a follower has, and nothing else that we act on. The work is already
             // done: every message carries CommitCount and Hash, and the code above recorded them with
@@ -1619,12 +1620,17 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
     }
 }
 
-void SQLiteNode::_onPeerError(SQLitePeer* peer)
+void SQLiteNode::_onPeerError(SQLitePeer* peer, bool socketError)
 {
     // Invalidate the session before update() can finish it, even if the socket hasn't closed yet.
-    if (peer == _syncPeer || (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer)) {
+    const bool subscribingToPeer = _state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer;
+    if (peer == _syncPeer || subscribingToPeer) {
         _reconnectPeer(peer);
-        _changeState(SQLiteNodeState::SEARCHING);
+        if (subscribingToPeer && socketError) {
+            _onLeaderLoss();
+        } else {
+            _changeState(SQLiteNodeState::SEARCHING);
+        }
         return;
     }
     peer->shutdownSocket();
@@ -2620,14 +2626,9 @@ void SQLiteNode::postPoll(fd_map& fdm, uint64_t& nextActivity)
             {
                 _processPeerMessages(nextActivity, peer, true);
                 SData reconnect("RECONNECT");
-                reconnect["Reason"] = "socket error";
+                reconnect["Reason"] = SOCKET_ERROR_REASON;
                 _sendToPeer(peer, reconnect);
-                if (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer) {
-                    _reconnectPeer(peer);
-                    _onLeaderLoss();
-                } else {
-                    _onPeerError(peer);
-                }
+                _onPeerError(peer, true);
             }
             break;
 

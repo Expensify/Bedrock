@@ -263,7 +263,7 @@ private:
 
     // Called when the peer sends us a message; throw an SException to reconnect.
     void _onMESSAGE(SQLitePeer* peer, const SData& message);
-    void _onPeerError(SQLitePeer* peer);
+    void _onPeerError(SQLitePeer* peer, bool socketError = false);
     void _reconnectAll();
     void _reconnectPeer(SQLitePeer* peer);
     void _recvSynchronize(SQLitePeer* peer, const SData& message);
