@@ -941,7 +941,11 @@ struct SQLiteNodeTest : tpunit::TestFixture
             approval["NumCommits"] = "0";
             auto live = node._addPeerHeaders(SData("TRANSACTION"));
             live["ID"] = to_string(before + 1);
-            live["NewHash"] = "";
+            live.content = "CREATE TABLE IF NOT EXISTS lastLiveCommit (id INTEGER PRIMARY KEY);";
+            const string guid = SToHex(before, 32);
+            live["NewHash"] = guid + ":" + SToHex(SHashSHA1(guid + live.content));
+            live["CommitCount"] = live["HashCommitID"] = live["ID"];
+            live["Hash"] = live["NewHash"];
             node._onMESSAGE(leader, live);
             node._onMESSAGE(leader, approval);
             node._onMESSAGE(other, live);
@@ -980,7 +984,13 @@ struct SQLiteNodeTest : tpunit::TestFixture
             ASSERT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
             EXPECT_TRUE(node._replicateQueue.empty());
             EXPECT_TRUE(node._replicateThreads.empty());
-            EXPECT_EQUAL(node.getCommitCount(), before);
+            // After losing the leader, this may be the only surviving copy of its last commit.
+            const bool drainLive = reason == "disconnect" || reason == "standdown";
+            const auto after = before + (drainLive ? 1 : 0);
+            EXPECT_EQUAL(node.getCommitCount(), after);
+            if (drainLive) {
+                EXPECT_EQUAL(dbPool->getBase().getCommittedHash(), live["NewHash"]);
+            }
             if (reason == "shutdown") {
                 EXPECT_TRUE(node.shutdownComplete());
                 continue;
@@ -994,10 +1004,12 @@ struct SQLiteNodeTest : tpunit::TestFixture
             node.notifyCommit();
             EXPECT_FALSE(node.update());
             EXPECT_TRUE(node.getState() == SQLiteNodeState::SUBSCRIBING);
-            node._onMESSAGE(leader, approval);
+            auto retry = node._addPeerHeaders(SData("SUBSCRIPTION_APPROVED"));
+            retry["NumCommits"] = "0";
+            node._onMESSAGE(leader, retry);
             EXPECT_TRUE(node.update());
             EXPECT_TRUE(node.getState() == SQLiteNodeState::FOLLOWING);
-            EXPECT_EQUAL(node.getCommitCount(), before);
+            EXPECT_EQUAL(node.getCommitCount(), after);
         }
     }
 
