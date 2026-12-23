@@ -2677,9 +2677,8 @@ void SQLiteNode::postPoll(fd_map& fdm, uint64_t& nextActivity)
 
 void SQLiteNode::notifyCommit() const
 {
-    // The sync thread clears the queue before checking for work, so one wakeup covers all pending commits.
-    // Concurrent callers can queue a few extra wakeups, but a worker draining commits can't fill the pipe
-    // while the sync thread is waiting to join it.
+    // The sync thread checks all pending work after waking, so one notification is enough.
+    // Coalescing notifications keeps replication workers from filling the pipe.
     if (_commitsToSend.empty()) {
         _commitsToSend.push(true);
     }
