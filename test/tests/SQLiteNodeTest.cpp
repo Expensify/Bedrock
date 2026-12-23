@@ -118,6 +118,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                                            TEST(SQLiteNodeTest::testReplicationRequiresLeader),
                                            TEST(SQLiteNodeTest::testSynchronizationRequests),
                                            TEST(SQLiteNodeTest::testInterruptedSubscription),
+                                           TEST(SQLiteNodeTest::testReconnectDuringReplay),
                                            TEST(SQLiteNodeTest::testCommandPortReopensAfterReplay),
                                            TEST(SQLiteNodeTest::testCommitWakeupCoalescing),
                                            TEST(SQLiteNodeTest::testReplicationShutdownDeadline),
@@ -1019,6 +1020,51 @@ struct SQLiteNodeTest : tpunit::TestFixture
             EXPECT_TRUE(node.update());
             EXPECT_TRUE(node.getState() == SQLiteNodeState::FOLLOWING);
             EXPECT_EQUAL(node.getCommitCount(), after);
+        }
+    }
+
+    void testReconnectDuringReplay()
+    {
+        for (const bool subscribing : {false, true}) {
+            SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "2.0");
+            auto* peer = node.getPeerByName("peer1");
+            peer->loggedIn = true;
+            peer->version = "1.0";
+            peer->state = SQLiteNodeState::LEADING;
+            node._changeState(SQLiteNodeState::WAITING);
+            if (subscribing) {
+                node._leadPeer = peer;
+                node._changeState(SQLiteNodeState::SUBSCRIBING);
+            } else {
+                node._changeState(SQLiteNodeState::SEARCHING);
+                node._syncPeer = peer;
+                node._changeState(SQLiteNodeState::SYNCHRONIZING);
+            }
+
+            // An empty batch is ready to finish on the next update().
+            const auto before = node.getCommitCount();
+            auto batch = node._addPeerHeaders(SData(subscribing ? "SUBSCRIPTION_APPROVED" : "SYNCHRONIZE_RESPONSE"));
+            batch["NumCommits"] = "0";
+            node._onMESSAGE(peer, batch);
+            ASSERT_TRUE(node._pendingSynchronization.has_value());
+            if (subscribing) {
+                auto live = node._addPeerHeaders(SData("TRANSACTION"));
+                live["ID"] = live["CommitCount"] = to_string(before + 1);
+                live["NewHash"] = "";
+                node._onMESSAGE(peer, live);
+            }
+
+            // The first peer on our version triggers a reconnect before we get the socket close callback.
+            auto login = node._addPeerHeaders(SData("LOGIN"));
+            login["Version"] = "2.0";
+            login["Priority"] = "2";
+            login["State"] = "SEARCHING";
+            node._onMESSAGE(node.getPeerByName("peer2"), login);
+            EXPECT_FALSE(peer->loggedIn);
+            EXPECT_FALSE(node._pendingSynchronization.has_value());
+            node.update();
+            EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
+            EXPECT_EQUAL(node.getCommitCount(), before + (subscribing ? 1 : 0));
         }
     }
 
