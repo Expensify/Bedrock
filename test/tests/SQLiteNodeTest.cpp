@@ -119,6 +119,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                                            TEST(SQLiteNodeTest::testSynchronizationRequests),
                                            TEST(SQLiteNodeTest::testInterruptedSubscription),
                                            TEST(SQLiteNodeTest::testCommandPortReopensAfterReplay),
+                                           TEST(SQLiteNodeTest::testCommitWakeupCoalescing),
                                            TEST(SQLiteNodeTest::testReplicationShutdownDeadline),
                                            TEST(SQLiteNodeTest::testReplicationHandleLifetime),
                                            TEST(SQLiteNodeTest::testSynchronizeCommitFailure),
@@ -1074,6 +1075,42 @@ struct SQLiteNodeTest : tpunit::TestFixture
         node.update();
         EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
         EXPECT_FALSE(node._blockedCommandPortForBeingBehind);
+    }
+
+    void testCommitWakeupCoalescing()
+    {
+        SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
+        auto* leader = node.getPeerByName("peer1");
+        leader->loggedIn = true;
+        leader->state = SQLiteNodeState::LEADING;
+        node._leadPeer = leader;
+        node._changeState(SQLiteNodeState::SUBSCRIBING);
+
+        const auto before = node.getCommitCount();
+        constexpr uint64_t batchSize = 64;
+        auto approval = node._addPeerHeaders(SData("SUBSCRIPTION_APPROVED"));
+        approval["CommitCount"] = to_string(before + batchSize);
+        approval["NumCommits"] = to_string(batchSize);
+        for (uint64_t i = 1; i <= batchSize; ++i) {
+            SData commit("COMMIT");
+            commit["CommitIndex"] = to_string(before + i);
+            commit["Hash"] = "";
+            approval.content += commit.serialize();
+        }
+        node._onMESSAGE(leader, approval);
+
+        // The sync thread can't read the pipe while joining workers. Keep the batch small enough that
+        // even one wakeup per commit fails the assertion without blocking the test on a full pipe.
+        const auto workers = node._replicateThreads.size();
+        node._stopReplication();
+        EXPECT_EQUAL(node.getCommitCount(), before + batchSize);
+        const auto wakeups = node._commitsToSend.size();
+        EXPECT_TRUE(wakeups > 0);
+        EXPECT_TRUE(wakeups <= workers);
+
+        // Direct callers, including leader commits, share the pending wakeup.
+        node.notifyCommit();
+        EXPECT_EQUAL(node._commitsToSend.size(), wakeups);
     }
 
     void testReplicationShutdownDeadline()
