@@ -375,11 +375,7 @@ void SQLiteNode::_replicate(size_t threadID)
                 _replicateQueue.erase(_replicateQueue.begin(), _replicateQueue.upper_bound(_db.getCommitCount()));
             }
             _replicateCV.notify_all();
-            // A single wakeup covers all completed commits. Don't fill the notification pipe while
-            // the sync thread is joining workers and can't read it. Concurrent extra wakeups are fine.
-            if (_commitsToSend.empty()) {
-                notifyCommit();
-            }
+            notifyCommit();
         }
     } catch (const exception& e) {
         _failReplication(nullptr, SData{}, e.what());
@@ -2674,9 +2670,12 @@ void SQLiteNode::postPoll(fd_map& fdm, uint64_t& nextActivity)
 
 void SQLiteNode::notifyCommit() const
 {
-    // Note: this can skip locking because it only accesses a single atomic variable, which makes it safe to call in
-    // private methods.
-    _commitsToSend.push(true);
+    // The sync thread clears the queue before checking for work, so one wakeup covers all pending commits.
+    // Concurrent callers can queue a few extra wakeups, but a worker draining commits can't fill the pipe
+    // while the sync thread is waiting to join it.
+    if (_commitsToSend.empty()) {
+        _commitsToSend.push(true);
+    }
 }
 
 void SQLiteNode::_sendPING(SQLitePeer* peer)
