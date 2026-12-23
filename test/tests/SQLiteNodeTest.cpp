@@ -1062,8 +1062,10 @@ struct SQLiteNodeTest : tpunit::TestFixture
         node._onMESSAGE(other, node._addPeerHeaders(SData("FOLLOWER_STATUS")));
         node.update();
         EXPECT_EQUAL(testServer.commandPortUnblockReasons, list<string>{"COMMITS_LAGGING_BEHIND"});
+        leader->reset();
         node._onDisconnect(leader);
         node.update();
+        EXPECT_TRUE(node.getState() == SQLiteNodeState::SEARCHING);
         EXPECT_FALSE(node._blockedCommandPortForBeingBehind);
     }
 
