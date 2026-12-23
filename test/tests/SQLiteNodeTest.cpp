@@ -928,7 +928,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
 
     void testInterruptedSubscription()
     {
-        for (const string reason : {"disconnect", "reconnect", "standdown", "duplicate approval", "invalid transaction", "plugin error", "shutdown"}) {
+        for (const string reason : {"disconnect", "socket error", "reconnect", "standdown", "duplicate approval", "invalid transaction", "plugin error", "shutdown"}) {
             SQLiteNode node(server, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
             auto* leader = node.getPeerByName("peer1");
             auto* other = node.getPeerByName("peer2");
@@ -962,8 +962,15 @@ struct SQLiteNodeTest : tpunit::TestFixture
             if (reason == "disconnect") {
                 leader->reset();
                 node._onDisconnect(leader);
-            } else if (reason == "reconnect") {
-                node._onMESSAGE(leader, node._addPeerHeaders(SData("RECONNECT")));
+            } else if (reason == "socket error" || reason == "reconnect") {
+                SData reconnect("RECONNECT");
+                reconnect["CommitCount"] = reconnect["HashCommitID"] = live["ID"];
+                reconnect["Hash"] = live["NewHash"];
+                if (reason == "socket error") {
+                    reconnect["Reason"] = reason;
+                }
+                node._onMESSAGE(leader, reconnect);
+                EXPECT_FALSE(leader->loggedIn);
             } else if (reason == "standdown") {
                 leader->state = SQLiteNodeState::STANDINGDOWN;
                 auto state = node._addPeerHeaders(SData("STATE"));
@@ -986,7 +993,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
             EXPECT_TRUE(node._replicateQueue.empty());
             EXPECT_TRUE(node._replicateThreads.empty());
             // After losing the leader, this may be the only surviving copy of its last commit.
-            const bool drainLive = reason == "disconnect" || reason == "standdown";
+            const bool drainLive = reason == "disconnect" || reason == "socket error" || reason == "standdown";
             const auto after = before + (drainLive ? 1 : 0);
             EXPECT_EQUAL(node.getCommitCount(), after);
             if (drainLive) {
