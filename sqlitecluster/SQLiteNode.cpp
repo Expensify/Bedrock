@@ -698,6 +698,11 @@ bool SQLiteNode::update()
     _updateCommandPortForWALSize(getOutstandingFramesToCheckpoint());
     unique_lock<decltype(_stateMutex)> uniqueLock(_stateMutex);
 
+    // Workers can catch up after we've already read the leader's last message.
+    if (_blockedCommandPortForBeingBehind) {
+        _updateCommandPortForReplicationLag();
+    }
+
     // If we failed to open the port at creation time, try again on each upate.
     if (!_port && !_host.empty()) {
         _port = openPort(_host);
@@ -1187,6 +1192,26 @@ bool SQLiteNode::update()
     return false;
 }
 
+void SQLiteNode::_updateCommandPortForReplicationLag()
+{
+    const auto* leader = _leadPeer.load();
+    const uint64_t leaderCount = leader ? leader->commitCount.load() : 0;
+    const uint64_t localCount = _db.getCommitCount();
+    const uint64_t lag = leaderCount > localCount ? leaderCount - localCount : 0;
+
+    // Stop taking commands at roughly 30 seconds of lag and resume once we're within about 2 seconds.
+    static const string blockReason = "COMMITS_LAGGING_BEHIND";
+    if (lag >= 12'500 && !_blockedCommandPortForBeingBehind) {
+        SINFO("Node is behind by " << lag << " commits, closing command port so it can catch up.");
+        _server.blockCommandPort(blockReason);
+        _blockedCommandPortForBeingBehind = true;
+    } else if (lag < 1'000 && _blockedCommandPortForBeingBehind) {
+        SINFO("Replication lag is " << lag << " commits, re-opening command port.");
+        _server.unblockCommandPort(blockReason);
+        _blockedCommandPortForBeingBehind = false;
+    }
+}
+
 void SQLiteNode::_updateCommandPortForWALSize(uint64_t outstandingFramesToCheckpoint)
 {
     const uint64_t maxOutstandingWALFrames = _maxOutstandingWALFrames.load();
@@ -1259,23 +1284,10 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
             peer->commandAddress = message["commandAddress"];
         }
         peer->setCommit(message.calcU64("CommitCount"), message["Hash"], hashCommitID);
-
-        // We check the commit difference with 12,500 commits behind because that
-        // represents ~30s of commits. If we're behind, let's close the command port
-        // so we can catch up with the cluster before processing new commands.
-        const string blockReason = "COMMITS_LAGGING_BEHIND";
-        const int64_t currentCommitDifference = peer->commitCount - getCommitCount();
-        if (peer == _leadPeer && currentCommitDifference >= 12'500 && !_blockedCommandPortForBeingBehind) {
-            SINFO("Node is behind by " + SToStr(currentCommitDifference) + " commits, closing command port so it can catch up.");
-            _server.blockCommandPort(blockReason);
-            _blockedCommandPortForBeingBehind = true;
-        } else if (currentCommitDifference < 1'000 && _blockedCommandPortForBeingBehind) {
-            // We'll open the command port again if we're 1k commits behind, which
-            // translates to ~2s of commits.
-            SINFO("Node is caught up enough (behind by " + SToStr(currentCommitDifference) + " commits), re-opening command port.");
-            _server.unblockCommandPort(blockReason);
-            _blockedCommandPortForBeingBehind = false;
+        if (peer == _leadPeer) {
+            _updateCommandPortForReplicationLag();
         }
+
         // Classify and process the message
         if (SIEquals(message.methodLine, "LOGIN")) {
             // LOGIN: This is the first message sent to and received from a new peer. It communicates the current state of
