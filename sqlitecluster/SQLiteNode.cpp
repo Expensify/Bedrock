@@ -1192,6 +1192,10 @@ bool SQLiteNode::update()
 void SQLiteNode::_updateCommandPortForReplicationLag()
 {
     const auto* leader = _leadPeer.load();
+    // Losing the leader leaves our lag unknown until we select a new leader or become one.
+    if (!leader && _state != SQLiteNodeState::LEADING) {
+        return;
+    }
     const uint64_t leaderCount = leader ? leader->commitCount.load() : 0;
     const uint64_t localCount = _db.getCommitCount();
     const uint64_t lag = leaderCount > localCount ? leaderCount - localCount : 0;
