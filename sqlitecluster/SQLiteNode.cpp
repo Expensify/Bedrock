@@ -229,8 +229,7 @@ SQLiteNode::ReplicationQueue::iterator SQLiteNode::_nextReplication()
         return _replicateQueue.end();
     }
     const SQLite::CommitID contiguous = _db.getCommitCount();
-    // A subscription can have live commits queued behind its approval. Don't start those writers
-    // until the sync thread has taken the exclusive database lock and entered FOLLOWING.
+    // Keep live writers behind the approval while the sync thread needs the exclusive lock to enter FOLLOWING.
     const auto through = _pendingSynchronization.has_value() ? _pendingSynchronization->through : numeric_limits<SQLite::CommitID>::max();
     if (contiguous >= through) {
         return _replicateQueue.end();
@@ -1440,8 +1439,7 @@ void SQLiteNode::_onMESSAGE(SQLitePeer* peer, const SData& message)
                     peer->subscribed = false;
                     _pendingSubscriptions.erase(peer);
                     if (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer) {
-                        // The leader ended this subscription while we were still catching up.
-                        _changeState(SQLiteNodeState::SEARCHING);
+                        _onLeaderLoss();
                     }
                 } else if (to == SQLiteNodeState::STANDINGUP) {
                     _sendStandupResponse(peer, message);
@@ -1653,6 +1651,18 @@ void SQLiteNode::_onConnect(SQLitePeer* peer)
     _sendToPeer(peer, login);
 }
 
+void SQLiteNode::_onLeaderLoss()
+{
+    _leadPeer = nullptr;
+    {
+        // There's no transition to FOLLOWING to protect. Let the bounded drain include live
+        // transactions too, since the leader may have sent its last commits only to us.
+        lock_guard lock(_replicateMutex);
+        _pendingSynchronization.reset();
+    }
+    _changeState(SQLiteNodeState::SEARCHING);
+}
+
 // --------------------------------------------------------------------------
 // On Peer Disconnections
 // --------------------------------------------------------------------------
@@ -1672,10 +1682,7 @@ void SQLiteNode::_onDisconnect(SQLitePeer* peer)
         // We've lost our leader: re-SEARCH
         PWARN("Lost our LEADER, re-SEARCHING.");
         SASSERTWARN(_state == SQLiteNodeState::SUBSCRIBING || _state == SQLiteNodeState::FOLLOWING);
-        {
-            _leadPeer = nullptr;
-        }
-        _changeState(SQLiteNodeState::SEARCHING);
+        _onLeaderLoss();
     }
 
     /// - Verify we didn't just lose contact with the peer we're synchronizing
@@ -2603,7 +2610,12 @@ void SQLiteNode::postPoll(fd_map& fdm, uint64_t& nextActivity)
                 SData reconnect("RECONNECT");
                 reconnect["Reason"] = "socket error";
                 _sendToPeer(peer, reconnect);
-                _onPeerError(peer);
+                if (_state == SQLiteNodeState::SUBSCRIBING && peer == _leadPeer) {
+                    _reconnectPeer(peer);
+                    _onLeaderLoss();
+                } else {
+                    _onPeerError(peer);
+                }
             }
             break;
 

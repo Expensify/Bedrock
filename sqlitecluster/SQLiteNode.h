@@ -259,6 +259,7 @@ private:
 
     // Called when we lose connection with a peer
     void _onDisconnect(SQLitePeer* peer);
+    void _onLeaderLoss();
 
     // Called when the peer sends us a message; throw an SException to reconnect.
     void _onMESSAGE(SQLitePeer* peer, const SData& message);
