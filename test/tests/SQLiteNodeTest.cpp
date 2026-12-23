@@ -118,6 +118,7 @@ struct SQLiteNodeTest : tpunit::TestFixture
                                            TEST(SQLiteNodeTest::testReplicationRequiresLeader),
                                            TEST(SQLiteNodeTest::testSynchronizationRequests),
                                            TEST(SQLiteNodeTest::testInterruptedSubscription),
+                                           TEST(SQLiteNodeTest::testCommandPortReopensAfterReplay),
                                            TEST(SQLiteNodeTest::testReplicationShutdownDeadline),
                                            TEST(SQLiteNodeTest::testReplicationHandleLifetime),
                                            TEST(SQLiteNodeTest::testSynchronizeCommitFailure),
@@ -1011,6 +1012,59 @@ struct SQLiteNodeTest : tpunit::TestFixture
             EXPECT_TRUE(node.getState() == SQLiteNodeState::FOLLOWING);
             EXPECT_EQUAL(node.getCommitCount(), after);
         }
+    }
+
+    void testCommandPortReopensAfterReplay()
+    {
+        TestServer testServer;
+        SQLiteNode node(testServer, dbPool, "test", "", peerList, configuredPriority, maxOutstandingWALFrames, 1000000000, "1.0");
+        auto* leader = node.getPeerByName("peer1");
+        leader->loggedIn = true;
+        leader->state = SQLiteNodeState::LEADING;
+        node._leadPeer = leader;
+        node._changeState(SQLiteNodeState::SUBSCRIBING);
+        const auto before = node.getCommitCount();
+        auto approval = node._addPeerHeaders(SData("SUBSCRIPTION_APPROVED"));
+        approval["NumCommits"] = "0";
+        node._onMESSAGE(leader, approval);
+        auto live = node._addPeerHeaders(SData("TRANSACTION"));
+        live["ID"] = to_string(before + 1);
+        live["NewHash"] = "";
+        live["CommitCount"] = to_string(before + 12'500);
+        node._onMESSAGE(leader, live);
+        ASSERT_EQUAL(testServer.commandPortBlockReasons, list<string>{"COMMITS_LAGGING_BEHIND"});
+
+        // Set up the last step of catch-up. At exactly 1,000 behind we must still be blocked.
+        leader->setCommit(before + 1'000, live["Hash"], live.calcU64("HashCommitID"));
+        ASSERT_TRUE(node.update());
+        ASSERT_TRUE(node.getState() == SQLiteNodeState::FOLLOWING);
+        EXPECT_TRUE(testServer.commandPortUnblockReasons.empty());
+        {
+            unique_lock lock(node._replicateMutex);
+            ASSERT_TRUE(node._replicateCV.wait_for(lock, 5s, [&]() {
+                return node.getCommitCount() == before + 1;
+            }));
+        }
+        // The worker's progress alone must clear the block, even if the leader goes quiet.
+        node.update();
+        node.update();
+        ASSERT_EQUAL(testServer.commandPortUnblockReasons, list<string>{"COMMITS_LAGGING_BEHIND"});
+
+        // If we fall behind again, only the selected leader's count matters.
+        auto state = node._addPeerHeaders(SData("STATE"));
+        state["State"] = "LEADING";
+        state["Priority"] = "2";
+        state["CommitCount"] = to_string(node.getCommitCount() + 12'500);
+        node._onMESSAGE(leader, state);
+        EXPECT_TRUE(node._blockedCommandPortForBeingBehind);
+        auto* other = node.getPeerByName("peer2");
+        other->loggedIn = true;
+        node._onMESSAGE(other, node._addPeerHeaders(SData("FOLLOWER_STATUS")));
+        node.update();
+        EXPECT_EQUAL(testServer.commandPortUnblockReasons, list<string>{"COMMITS_LAGGING_BEHIND"});
+        node._onDisconnect(leader);
+        node.update();
+        EXPECT_FALSE(node._blockedCommandPortForBeingBehind);
     }
 
     void testReplicationShutdownDeadline()
