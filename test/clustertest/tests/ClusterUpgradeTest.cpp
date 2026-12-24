@@ -22,6 +22,14 @@ struct ClusterUpgradeTest : tpunit::TestFixture
 
     void setup()
     {
+        // Exercise a rolling restart from a specific built checkout, including an unreleased base commit.
+        if (const char* base = getenv("BEDROCK_TEST_UPGRADE_FROM")) {
+            prodBedrockName = string(base) + "/bedrock";
+            prodBedrockPluginName = string(base) + "/test/clustertest/testplugin/testplugin.so";
+            startCluster();
+            return;
+        }
+
         // Get the most recent releases.
         const size_t RECENT_RELEASES_TO_CHECK = 5;
 
@@ -87,6 +95,11 @@ struct ClusterUpgradeTest : tpunit::TestFixture
             rmdir(brReleaseDir.c_str());
         }
 
+        startCluster();
+    }
+
+    void startCluster()
+    {
         // Figure out where the new test plugin is.
         char cwd[1024];
         if (!getcwd(cwd, sizeof(cwd))) {
@@ -95,7 +108,11 @@ struct ClusterUpgradeTest : tpunit::TestFixture
         newTestPlugin = string(cwd) + "/testplugin/testplugin.so";
 
         // Load the whole prod cluster with the prod test plugin.
-        tester = new BedrockClusterTester("db," + prodBedrockPluginName, prodBedrockName);
+        map<string, string> args;
+        if (BedrockTester::ENABLE_HCTREE) {
+            args["-parallelCommits"] = "";
+        }
+        tester = new BedrockClusterTester(ClusterSize::THREE_NODE_CLUSTER, {}, args, {}, "db," + prodBedrockPluginName, prodBedrockName);
     }
 
     void teardown()
@@ -171,6 +188,7 @@ struct ClusterUpgradeTest : tpunit::TestFixture
 
         // Restart 2 on the new version.
         tester->getTester(2).stopServer();
+        verifyReplication("catch up the upgraded follower", 0, {0, 1});
         tester->getTester(2).serverName = "bedrock";
         tester->getTester(2).updateArgs({{"-plugins", "db," + newTestPlugin}});
         tester->getTester(2).startServer();
