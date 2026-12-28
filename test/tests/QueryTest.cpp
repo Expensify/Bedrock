@@ -15,6 +15,7 @@ struct QueryTest : tpunit::TestFixture
                               TEST(QueryTest::testOK),
                               TEST(QueryTest::testInvalidMySQLResult),
                               TEST(QueryTest::testWrite),
+                              TEST(QueryTest::testReturnLastInsertRowID),
                               TEST(QueryTest::testWriteInSecondStatement),
                               TEST(QueryTest::testNoWhere),
                               TEST(QueryTest::testPercentile),
@@ -123,6 +124,34 @@ struct QueryTest : tpunit::TestFixture
 
         // Parse the first item in the first row of results and check that.
         ASSERT_EQUAL(JSON::Value::parse(resultJSON)[0]["value"].getString(), "first value");
+    }
+
+    void testReturnLastInsertRowID()
+    {
+        SData query("Query");
+        query["ReadDBFlags"] = "-json";
+
+        // A plain insert returns the row ID by default.
+        query["query"] = "INSERT INTO queryTest (rowid, key, value) VALUES (101, 101, 'plain');";
+        const SData defaultResponse = tester->executeWaitMultipleData({query}).front();
+        ASSERT_EQUAL(defaultResponse.methodLine, "200 OK");
+        ASSERT_EQUAL(defaultResponse["lastInsertRowID"], "101");
+
+        // With row IDs disabled, both the initial insert and the ignored duplicate succeed without a row ID.
+        query["ReturnLastInsertRowID"] = "false";
+        query["query"] = "INSERT OR IGNORE INTO queryTest (rowid, key, value) VALUES (102, 102, 'first');";
+        const SData inserted = tester->executeWaitMultipleData({query}).front();
+        ASSERT_EQUAL(inserted.methodLine, "200 OK");
+        ASSERT_FALSE(inserted.isSet("lastInsertRowID"));
+
+        query["query"] = "INSERT OR IGNORE INTO queryTest (rowid, key, value) VALUES (102, 102, 'later');";
+        const SData ignored = tester->executeWaitMultipleData({query}).front();
+        ASSERT_EQUAL(ignored.methodLine, "200 OK");
+        ASSERT_FALSE(ignored.isSet("lastInsertRowID"));
+
+        query["query"] = "SELECT value FROM queryTest WHERE rowid = 102;";
+        const string resultJSON = tester->executeWaitVerifyContent(query);
+        ASSERT_EQUAL(JSON::Value::parse(resultJSON)[0]["value"].getString(), "first");
     }
 
     void testWriteInSecondStatement()
