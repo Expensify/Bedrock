@@ -7,6 +7,10 @@ Provides direct SQL access to the underlying database.  Commands include:
 
  * *Query( query, [format: json&#124;text] )* - Returns the result of a read query, or executes a write query
 
+`INSERT` queries return a `lastInsertRowID` response header by default. Send
+`ReturnLastInsertRowID: false` to omit it when the caller does not need the ID,
+such as for an `INSERT OR IGNORE` that may insert no rows.
+
 For example, this can be used just like any other database.  First, create a table:
 
     $ nc localhost 8888
