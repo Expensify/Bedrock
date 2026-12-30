@@ -173,11 +173,14 @@ bool BedrockDBCommand::peek(SQLite& db)
 
 void BedrockDBCommand::process(SQLite& db)
 {
+    static const string RETURN_LAST_INSERT_ROW_ID = "ReturnLastInsertRowID";
+
     if (db.getUpdateNoopMode()) {
         SINFO("Query run in mocked request, just ignoring.");
         return;
     }
     BedrockPlugin::verifyAttributeBool(request, "nowhere", false);
+    BedrockPlugin::verifyAttributeBool(request, RETURN_LAST_INSERT_ROW_ID, false);
 
     const string upperQuery = SToUpper(query);
     if (!request.test("nowhere") &&
@@ -195,8 +198,8 @@ void BedrockDBCommand::process(SQLite& db)
         STHROW("502 Query failed");
     }
 
-    // Worked! Let's save the last inserted row id
-    if (SStartsWith(upperQuery, "INSERT ")) {
+    const bool returnLastInsertRowID = !SIEquals(request[RETURN_LAST_INSERT_ROW_ID], "false");
+    if (returnLastInsertRowID && SStartsWith(upperQuery, "INSERT ")) {
         response["lastInsertRowID"] = SToStr(db.getLastInsertRowID());
     }
 
